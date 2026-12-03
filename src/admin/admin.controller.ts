@@ -185,6 +185,17 @@ export class AdminController {
     return this.adminService.listPendingProducts();
   }
 
+  @UseGuards(JwtAuthGuard, AdminGuard)
+  @Post('products/:id/reject-marketplace')
+  rejectMarketplaceProduct(
+    @Req() req: any,
+    @Param('id') productId: string,
+    @Body('reason') reason: unknown,
+  ) {
+    this.checkAdmin(req);
+    return this.adminService.rejectMarketplaceProduct(productId, reason);
+  }
+
   @UseGuards(JwtAuthGuard)
   @Post('products/:id/approve')
   @ApiOperation({ summary: 'Approve product (ADMIN)' })

@@ -1920,6 +1920,15 @@ export class ProductImportService {
             return;
           }
 
+          if (
+            job.source === ProductImportSource.API &&
+            claimedRow.action !== ProductImportRowAction.NEW
+          ) {
+            throw new BadRequestException(
+              'Pazaryeri aktarımında yalnızca yeni ürün oluşturulabilir',
+            );
+          }
+
           await this.processImportRow(tx, company.id, claimedRow);
         });
       } catch (error) {
@@ -2651,6 +2660,69 @@ export class ProductImportService {
     );
   }
 
+  async createMarketplacePreview(
+    user: ImportUser,
+    input: {
+      sourceLabel: string;
+      marketplaceOrigin: {
+        provider: 'TRENDYOL' | 'N11' | 'AMAZON';
+        connectionId: string;
+        externalProductId: string;
+      };
+      title: string;
+      description?: string;
+      brand?: string;
+      barcode?: string;
+      sku: string;
+      categoryPath: string;
+      unitType: string;
+      moq: number;
+      basePrice: number;
+      stockQuantity: number;
+      relatedRows?: ImportRelatedRows;
+    },
+  ) {
+    const company = await this.requireVerifiedSellerCompany(user);
+
+    if (!this.text(input.sku) || !this.text(input.categoryPath)) {
+      throw new BadRequestException('Nex SKU ve kategori zorunludur');
+    }
+    if (!Number.isSafeInteger(input.moq) || input.moq < 1) {
+      throw new BadRequestException('Minimum sipariş miktarı pozitif tam sayı olmalıdır');
+    }
+    if (!Number.isFinite(input.basePrice) || input.basePrice < 0) {
+      throw new BadRequestException('Nex fiyatı geçerli bir sayı olmalıdır');
+    }
+    if (!Number.isSafeInteger(input.stockQuantity) || input.stockQuantity < 0) {
+      throw new BadRequestException('Nex stoğu sıfır veya pozitif tam sayı olmalıdır');
+    }
+
+    return this.createImportJob(
+      company.id,
+      ProductImportSource.API,
+      input.sourceLabel,
+      [{
+        rowNumber: 1,
+        raw: {
+          title: input.title,
+          description: input.description,
+          brand: input.brand,
+          barcode: input.barcode,
+          sku: input.sku,
+          categoryPath: input.categoryPath,
+          unitType: input.unitType,
+          moq: input.moq,
+          quantityStep: input.moq,
+          basePrice: input.basePrice,
+          stockQuantity: input.stockQuantity,
+          sourceLanguage: 'tr',
+          marketplaceOrigin: input.marketplaceOrigin,
+        },
+      }],
+      input.relatedRows,
+    );
+  }
+
   private async createImportJob(
     sellerId: string,
     source: ProductImportSource,
@@ -2991,6 +3063,7 @@ export class ProductImportService {
     }
 
     const classifiedRows = await this.classifyRows(
+      source,
       sellerId,
       normalizedRows,
       requiredAttributesByCategory,
@@ -3284,6 +3357,7 @@ export class ProductImportService {
   }
 
   private async classifyRows(
+    source: ProductImportSource,
     sellerId: string,
     rows: Array<{
       rowNumber: number;
@@ -3443,6 +3517,12 @@ export class ProductImportService {
       }
 
       const existing = byId ?? bySku;
+
+      if (source === ProductImportSource.API && (existing || row.normalized.productId)) {
+        errors.push(
+          'Pazaryeri aktarımında mevcut ürün güncellenemez. Yeni bir Nex SKU girin',
+        );
+      }
 
       if (existing?.archivedAt) {
         errors.push(

@@ -1,3 +1,4 @@
+import { approveMarketplaceProduct, withMarketplaceOrigin } from './marketplace-product-approval';
 import {
   ForbiddenException,
   Injectable,
@@ -1516,38 +1517,52 @@ export class ProductService {
       throw new NotFoundException('Ürün bulunamadı');
     }
 
+    if (product.marketplaceRejectedAt) {
+      throw new BadRequestException('Reddedilmiş pazaryeri ürünü onaylanamaz');
+    }
+
     if (product.archivedAt) {
       throw new BadRequestException(
         'Arşivlenmiş ürün yeniden onaylanamaz',
       );
     }
 
+    const include = {
+      category: true,
+      images: {
+        orderBy: { sortOrder: 'asc' },
+      },
+      seller: {
+        select: {
+          id: true,
+          name: true,
+          verified: true,
+          status: true,
+          rating: true,
+          reviewCount: true,
+          city: true,
+          responseTime: true,
+        },
+      },
+    } as const;
+
+    if (!product.isApproved) {
+      const [withSource] = await withMarketplaceOrigin(this.prisma, [product]);
+      if (withSource.marketplaceProvider) {
+        return approveMarketplaceProduct(this.prisma, id, include);
+      }
+    }
+
     return this.prisma.product.update({
       where: {
         id,
         archivedAt: null,
+        marketplaceRejectedAt: null,
       },
       data: {
         isApproved: true,
       },
-      include: {
-        category: true,
-        images: {
-          orderBy: { sortOrder: 'asc' },
-        },
-        seller: {
-          select: {
-            id: true,
-            name: true,
-            verified: true,
-            status: true,
-            rating: true,
-            reviewCount: true,
-            city: true,
-            responseTime: true,
-          },
-        },
-      },
+      include,
     });
   }
 }

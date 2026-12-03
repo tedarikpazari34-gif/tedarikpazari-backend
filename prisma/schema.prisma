@@ -226,6 +226,8 @@ model Company {
   invoicesAsBuyer InvoiceRecord[] @relation("BuyerInvoiceRecords")
   invoicesAsSeller InvoiceRecord[] @relation("SellerInvoiceRecords")
   invoicesAsIssuer InvoiceRecord[] @relation("IssuerInvoiceRecords")
+
+  marketplaceConnections MarketplaceConnection[]
 }
 
 model CompanyWallet {
@@ -462,6 +464,8 @@ model Product {
 
   isActive   Boolean @default(true)
   isApproved Boolean @default(false)
+  marketplaceRejectedAt      DateTime?
+  marketplaceRejectionReason String?
   archivedAt DateTime?
 
   createdAt DateTime @default(now())
@@ -1445,4 +1449,25 @@ model IyzicoWebhookNotification {
 
   @@unique([webhookEventId, adminUserId])
   @@index([adminUserId])
+}
+
+enum MarketplaceProvider {
+  TRENDYOL
+  N11
+  AMAZON
+}
+
+model MarketplaceConnection {
+  id                   String              @id @default(cuid())
+  sellerId             String
+  provider             MarketplaceProvider
+  externalStoreId      String
+  encryptedCredentials String
+  isEnabled            Boolean             @default(false)
+  createdAt            DateTime            @default(now())
+  updatedAt            DateTime            @updatedAt
+
+  seller Company @relation(fields: [sellerId], references: [id])
+
+  @@unique([sellerId, provider, externalStoreId])
 }

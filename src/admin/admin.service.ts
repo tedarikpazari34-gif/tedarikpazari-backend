@@ -1,4 +1,5 @@
-import {
+import { approveMarketplaceProduct, withMarketplaceOrigin } from '../product/marketplace-product-approval';
+import { BadRequestException,
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
@@ -235,7 +236,7 @@ export class AdminService {
 
 
   async listAllProducts() {
-    return this.prisma.product.findMany({
+    const products = await this.prisma.product.findMany({
       include: {
         seller: true,
         category: true,
@@ -260,6 +261,8 @@ export class AdminService {
         createdAt: 'desc',
       },
     });
+
+    return withMarketplaceOrigin(this.prisma, products);
   }
 
   async deactivateProduct(productId: string) {
@@ -305,9 +308,10 @@ export class AdminService {
   }
 
   async listPendingProducts() {
-    return this.prisma.product.findMany({
+    const products = await this.prisma.product.findMany({
       where: {
         isApproved: false,
+        marketplaceRejectedAt: null,
       },
       include: {
         seller: true,
@@ -322,6 +326,8 @@ export class AdminService {
         createdAt: 'desc',
       },
     });
+
+    return withMarketplaceOrigin(this.prisma, products);
   }
 
   async approveProduct(productId: string) {
@@ -339,10 +345,26 @@ export class AdminService {
       );
     }
 
+    if (product.marketplaceRejectedAt) {
+      throw new BadRequestException('Reddedilmiş pazaryeri ürünü onaylanamaz');
+    }
+
+    if (!product.isApproved) {
+      const [withSource] = await withMarketplaceOrigin(this.prisma, [product]);
+      if (withSource.marketplaceProvider) {
+        return approveMarketplaceProduct(this.prisma, productId, {
+          seller: true,
+          category: true,
+          images: true,
+        });
+      }
+    }
+
     return this.prisma.product.update({
       where: {
         id: productId,
         archivedAt: null,
+        marketplaceRejectedAt: null,
       },
       data: {
         isApproved: true,
@@ -354,4 +376,56 @@ export class AdminService {
       },
     });
   }
+
+  async rejectMarketplaceProduct(productId: string, input: unknown) {
+    const reason = typeof input === 'string' ? input.trim() : '';
+    if (!reason || reason.length > 1000) {
+      throw new BadRequestException('Ret gerekçesi 1 ile 1000 karakter arasında olmalıdır');
+    }
+
+    const product = await this.prisma.product.findUnique({ where: { id: productId } });
+    if (!product || product.archivedAt) {
+      throw new NotFoundException('Reddedilecek ürün bulunamadı');
+    }
+
+    const [withSource] = await withMarketplaceOrigin(this.prisma, [product]);
+    if (!withSource.marketplaceProvider) {
+      throw new BadRequestException('Bu ret işlemi pazaryeri ürünleri için kullanılabilir');
+    }
+
+    return this.prisma.$transaction(async (tx) => {
+      const rejectedAt = new Date();
+      const result = await tx.product.updateMany({
+        where: { id: productId, archivedAt: null, isApproved: false, marketplaceRejectedAt: null },
+        data: {
+          marketplaceRejectedAt: rejectedAt,
+          marketplaceRejectionReason: reason,
+          isActive: false,
+        },
+      });
+
+      if (result.count !== 1) {
+        throw new BadRequestException('Bu ürün için artık ret kararı verilemez');
+      }
+
+      const recipients = await tx.user.findMany({
+        where: { companyId: product.sellerId, role: 'SELLER' },
+        select: { id: true },
+      });
+      if (recipients.length) {
+        await tx.notification.createMany({
+          data: recipients.map(({ id }) => ({
+            userId: id,
+            type: 'SYSTEM',
+            title: 'Ürününüz reddedildi',
+            message: `${product.title}: ${reason}`,
+            link: '/seller/products/import',
+          })),
+        });
+      }
+
+      return { id: productId, status: 'REJECTED', rejectionReason: reason };
+    });
+  }
+
 }

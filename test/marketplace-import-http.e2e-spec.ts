@@ -1,0 +1,343 @@
+import { INestApplication, ValidationPipe } from '@nestjs/common';
+import { JwtService } from '@nestjs/jwt';
+import { PassportModule } from '@nestjs/passport';
+import { Test } from '@nestjs/testing';
+import { randomUUID } from 'crypto';
+import request = require('supertest');
+import { AdminController } from '../src/admin/admin.controller';
+import { AdminService } from '../src/admin/admin.service';
+import { AiService } from '../src/ai/ai.service';
+import { JwtStrategy } from '../src/auth/jwt.strategy';
+import { SensitiveDataService } from '../src/common/security/sensitive-data.service';
+import { ChatGateway } from '../src/chat/chat.gateway';
+import { MailService } from '../src/mail/mail.service';
+import { NotificationController } from '../src/notification/notification.controller';
+import { NotificationService } from '../src/notification/notification.service';
+import { OrderController } from '../src/order/order.controller';
+import { OrderService } from '../src/order/order.service';
+import { IyzicoService } from '../src/payments/iyzico.service';
+import { PrismaService } from '../src/prisma/prisma.service';
+import { PushService } from '../src/push/push.service';
+import { PrismaService as ProductPrismaService } from '../src/prisma.service';
+import { MarketplaceConnectionController } from '../src/product/marketplace-connection.controller';
+import { MarketplaceConnectionService } from '../src/product/marketplace-connection.service';
+import { ProductCatalogService } from '../src/product/product-catalog.service';
+import { ProductController } from '../src/product/product.controller';
+import { ProductImportService } from '../src/product/product-import.service';
+import { ProductRevisionService } from '../src/product/product-revision.service';
+import { ProductService } from '../src/product/product.service';
+import { ProductXmlFeedService } from '../src/product/product-xml-feed.service';
+
+jest.setTimeout(30000);
+
+describe.each(['onay', 'ret'] as const)('Izole pazaryeri aktarimi HTTP E2E | %s', decision => {
+  let app: INestApplication | undefined;
+  let prisma: PrismaService | undefined;
+  let isolated = false;
+  let connectionId: string | undefined;
+  let jobId: string | undefined;
+  const runId = randomUUID();
+  const sku = `NEX-E2E-${runId.toUpperCase()}`;
+  const title = `Nex E2E Trendyol ürünü ${runId}`;
+  const sellerId = 'nex-e2e-company-seller';
+  const sellerUserId = 'nex-e2e-user-seller';
+  const approvalMessage = `${title} yönetici tarafından onaylandı.`;
+  const storeId = `${Date.now()}${decision === 'onay' ? 1 : 2}`;
+  const barcode = decision === 'onay' ? '8690000000001' : '8690000000002';
+  const rejectionReason = `Test ret gerekçesi ${runId}`;
+  const connectionsPath = '/api/seller/marketplace-connections/trendyol';
+  const jobsPath = '/api/products/bulk-import/jobs';
+
+  beforeAll(async () => {
+    const rawUrl = process.env.NEX_MARKETPLACE_TEST_DATABASE_URL;
+    if (!rawUrl) throw new Error('Izole pazaryeri test baglantisi gerekli');
+    const url = new URL(rawUrl);
+    const socket = url.searchParams.get('host') ?? '';
+    if (
+      url.protocol !== 'postgresql:' || url.hostname !== 'localhost' ||
+      url.port !== '55491' || url.username !== 'nex_marketplace_test' ||
+      url.pathname !== '/nex_marketplace_e2e' ||
+      !/^\/tmp\/nex-mp-e2e-[a-z0-9_]+\/socket$/.test(socket)
+    ) {
+      throw new Error('Izole pazaryeri test baglantisi gecersiz');
+    }
+
+    prisma = new PrismaService({ datasources: { db: { url: rawUrl } } });
+    const [identity] = await prisma.$queryRaw<Array<{
+      name: string; username: string; port: string; unix: boolean; listeners: string;
+    }>>`
+      SELECT current_database() AS name, current_user AS username,
+             current_setting('port') AS port, inet_server_addr() IS NULL AS unix,
+             current_setting('listen_addresses') AS listeners
+    `;
+    if (
+      identity?.name !== 'nex_marketplace_e2e' ||
+      identity.username !== 'nex_marketplace_test' || identity.port !== '55491' ||
+      !identity.unix || identity.listeners !== ''
+    ) {
+      throw new Error('Izole pazaryeri test veritabani kimligi eslesmedi');
+    }
+    isolated = true;
+
+    jest.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const upstream = new URL(String(input));
+      if (
+        upstream.origin !== 'https://apigw.trendyol.com' ||
+        upstream.pathname !== `/integration/product/sellers/${storeId}/products/approved` ||
+        init?.method !== 'GET'
+      ) {
+        throw new Error('Beklenmeyen dis istek');
+      }
+      return new Response(JSON.stringify({
+        content: [{
+          contentId: 42,
+          title,
+          description: 'Test ürünü',
+          variants: [{
+            barcode,
+            attributes: [{ attributeValue: 'Mavi' }],
+            stock: { quantity: 999 },
+            price: { salePrice: 450 },
+          }],
+        }],
+      }));
+    });
+
+    const module = await Test.createTestingModule({
+      imports: [PassportModule],
+      controllers: [
+        MarketplaceConnectionController,
+        ProductController,
+        AdminController,
+        NotificationController,
+        OrderController,
+      ],
+      providers: [
+        { provide: PrismaService, useValue: prisma },
+        { provide: ProductPrismaService, useExisting: PrismaService },
+        { provide: AiService, useValue: {} },
+        ProductService,
+        AdminService,
+        NotificationService,
+        OrderService,
+        { provide: ChatGateway, useValue: {} },
+        { provide: PushService, useValue: {} },
+        { provide: MailService, useValue: {} },
+        { provide: IyzicoService, useValue: {} },
+        { provide: ProductXmlFeedService, useValue: {} },
+        ProductCatalogService,
+        ProductImportService,
+        ProductRevisionService,
+        MarketplaceConnectionService,
+        SensitiveDataService,
+        JwtStrategy,
+      ],
+    }).compile();
+
+    jest.spyOn(module.get(NotificationService), 'createNotification').mockResolvedValue(null as never);
+    app = module.createNestApplication();
+    app.setGlobalPrefix('api');
+    app.useGlobalPipes(new ValidationPipe({ whitelist: true, transform: true }));
+    await app.init();
+  });
+
+  afterAll(async () => {
+    try {
+      if (isolated && prisma) {
+        await prisma.$transaction(async tx => {
+          await tx.notification.deleteMany({
+            where: {
+              userId: sellerUserId,
+              OR: [
+                { message: approvalMessage },
+                { message: { contains: rejectionReason } },
+              ],
+            },
+          });
+          if (jobId) await tx.productImportJob.deleteMany({ where: { id: jobId, sellerId } });
+          await tx.order.deleteMany({ where: { sellerId, product: { sellerId, sku } } });
+          await tx.product.deleteMany({ where: { sellerId, sku } });
+          await tx.marketplaceConnection.deleteMany({
+            where: { sellerId, externalStoreId: storeId, provider: 'TRENDYOL' },
+          });
+        });
+      }
+    } finally {
+      jest.restoreAllMocks();
+      try {
+        await app?.close();
+      } finally {
+        await prisma?.$disconnect();
+      }
+    }
+  });
+
+  const tokenFor = async (userId: string) => {
+    const secret = process.env.JWT_SECRET;
+    if (!secret || secret.length < 64) throw new Error('Test JWT anahtari gerekli');
+    const user = await prisma!.user.findUniqueOrThrow({
+      where: { id: userId },
+      select: { id: true, sessionVersion: true },
+    });
+    return new JwtService({ secret }).sign(
+      { sub: user.id, sessionVersion: user.sessionVersion },
+      { expiresIn: '5m' },
+    );
+  };
+
+  it('aktarimdan sonra yonetici karari, satici bildirimi ve alici gorunurlugu dogrulanir', async () => {
+    const bearer = await tokenFor(sellerUserId);
+    const adminBearer = await tokenFor('nex-e2e-user-admin');
+    const buyerBearer = await tokenFor('nex-e2e-user-buyer');
+    const http = request(app!.getHttpServer());
+
+    const connection = await http.post(connectionsPath)
+      .set('Authorization', `Bearer ${bearer}`)
+      .send({ externalStoreId: storeId, apiKey: 'fake-key', apiSecret: 'fake-secret' })
+      .expect(201);
+    expect(connection.body).toMatchObject({ provider: 'TRENDYOL', externalStoreId: storeId });
+    expect(connection.body).not.toHaveProperty('encryptedCredentials');
+    connectionId = connection.body.id;
+    expect(typeof connectionId).toBe('string');
+
+    const preview = await http.post(`${connectionsPath}/${connectionId}/products/42/preview`)
+      .set('Authorization', `Bearer ${bearer}`)
+      .send({
+        sku, categoryPath: 'Nex E2E Pazaryeri', unitType: 'ADET',
+        moq: 12, basePrice: 90, stockQuantity: 36,
+        variants: [{ barcode, sku: `${sku}-MAVI`, price: 95, stockQuantity: 36 }],
+      })
+      .expect(201);
+    jobId = preview.body.id ?? preview.body.jobId ?? preview.body.job?.id;
+    expect(typeof jobId).toBe('string');
+
+    await http.post(`${jobsPath}/${jobId}/confirm`)
+      .set('Authorization', `Bearer ${bearer}`)
+      .expect(201);
+    await http.post(`${jobsPath}/${jobId}/process-next`)
+      .set('Authorization', `Bearer ${bearer}`)
+      .send({ batchSize: 1 })
+      .expect(201);
+
+    const job = await prisma!.productImportJob.findUniqueOrThrow({ where: { id: jobId } });
+    expect(job).toMatchObject({ status: 'COMPLETED', errorRows: 0, newRows: 1 });
+
+    const product = await prisma!.product.findFirstOrThrow({
+      where: { sellerId, sku },
+      include: { variants: true },
+    });
+    expect(product).toMatchObject({ isApproved: false, moq: 12, stockQuantity: 36 });
+    expect(Number(product.basePrice)).toBe(90);
+    expect(product.variants).toHaveLength(1);
+    expect(product.variants[0].stockQuantity).toBe(36);
+    expect(Number(product.variants[0].price)).toBe(95);
+
+    const detailPath = `/api/products/${product.id}`;
+    const catalog = () => http.get('/api/products')
+      .query({ sellerId })
+      .set('Authorization', `Bearer ${buyerBearer}`)
+      .expect(200);
+    const sellerNotifications = () => http.get('/api/notifications/mine')
+      .set('Authorization', `Bearer ${bearer}`)
+      .expect(200);
+
+    const pendingCatalog = await catalog();
+    expect(pendingCatalog.body).not.toContainEqual(expect.objectContaining({ id: product.id }));
+    await http.get(detailPath)
+      .set('Authorization', `Bearer ${buyerBearer}`)
+      .expect(404);
+
+    if (decision === 'ret') {
+      await http.post(`/api/admin/products/${product.id}/reject-marketplace`)
+        .set('Authorization', `Bearer ${adminBearer}`)
+        .send({ reason: rejectionReason })
+        .expect(201);
+
+      await http.post(`/api/admin/products/${product.id}/approve`)
+        .set('Authorization', `Bearer ${adminBearer}`)
+        .expect(400);
+      await http.patch(`${detailPath}/approve`)
+        .set('Authorization', `Bearer ${adminBearer}`)
+        .expect(400);
+
+      const rejected = await prisma!.product.findUniqueOrThrow({ where: { id: product.id } });
+      expect(rejected.isApproved).toBe(false);
+      expect(rejected.marketplaceRejectedAt).toBeInstanceOf(Date);
+
+      const notifications = await prisma!.notification.findMany({
+        where: {
+          userId: sellerUserId,
+          message: { contains: rejectionReason },
+        },
+      });
+      expect(notifications).toHaveLength(1);
+      expect(notifications[0].link).toBe('/seller/products/import');
+      const inbox = await sellerNotifications();
+      expect(inbox.body).toContainEqual(expect.objectContaining({ id: notifications[0].id }));
+      const rejectedCatalog = await catalog();
+      expect(rejectedCatalog.body).not.toContainEqual(expect.objectContaining({ id: product.id }));
+      expect(await prisma!.notification.count({
+        where: { userId: sellerUserId, message: approvalMessage },
+      })).toBe(0);
+
+      await http.get(detailPath)
+        .set('Authorization', `Bearer ${buyerBearer}`)
+        .expect(404);
+      return;
+    }
+
+    await http.post(`/api/admin/products/${product.id}/approve`)
+      .set('Authorization', `Bearer ${adminBearer}`)
+      .expect(201);
+    await http.patch(`${detailPath}/approve`)
+      .set('Authorization', `Bearer ${adminBearer}`)
+      .expect(200);
+
+    const notifications = await prisma!.notification.findMany({
+      where: { userId: sellerUserId, message: approvalMessage },
+    });
+    expect(notifications).toHaveLength(1);
+    expect(notifications[0]).toMatchObject({
+      title: 'Ürününüz onaylandı',
+      link: '/seller/products/import',
+    });
+
+    const detail = await http.get(detailPath)
+      .set('Authorization', `Bearer ${buyerBearer}`)
+      .expect(200);
+    expect(detail.body).toMatchObject({ id: product.id, moq: 12 });
+    expect(Number(detail.body.basePrice)).toBe(90);
+
+    const inbox = await sellerNotifications();
+    expect(inbox.body).toContainEqual(expect.objectContaining({ id: notifications[0].id }));
+    const approvedCatalog = await catalog();
+    expect(approvedCatalog.body).toContainEqual(expect.objectContaining({ id: product.id, moq: 12 }));
+
+    const variantId = product.variants[0].id;
+    const createOrder = (quantity: number, expectedTotalAmount: string) =>
+      http.post('/api/orders/direct')
+        .set('Authorization', `Bearer ${buyerBearer}`)
+        .send({ productId: product.id, variantId, quantity, expectedTotalAmount });
+
+    await createOrder(13, '1235.00').expect(400);
+    await createOrder(24, '2160.00').expect(400);
+    expect(await prisma!.order.count({ where: { productId: product.id } })).toBe(0);
+    expect(await prisma!.productVariant.findUniqueOrThrow({ where: { id: variantId } }))
+      .toMatchObject({ stockQuantity: 36, reservedQuantity: 0 });
+
+    const response = await createOrder(24, '2280.00').expect(201);
+    expect(response.body.order).toMatchObject({
+      productId: product.id,
+      variantId,
+      quantity: 24,
+      status: 'PENDING_PAYMENT',
+      stockReservationStatus: 'RESERVED',
+    });
+    expect(Number(response.body.order.unitPriceSnapshot)).toBe(95);
+    expect(Number(response.body.order.totalAmount)).toBe(2280);
+    expect(await prisma!.productVariant.findUniqueOrThrow({ where: { id: variantId } }))
+      .toMatchObject({ stockQuantity: 36, reservedQuantity: 24 });
+    expect(await prisma!.product.findUniqueOrThrow({ where: { id: product.id } }))
+      .toMatchObject({ reservedQuantity: 0 });
+  });
+});
