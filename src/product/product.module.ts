@@ -1,5 +1,6 @@
 import { Module } from '@nestjs/common';
 import { PrismaService } from '../prisma.service';
+import { PrismaModule } from '../prisma/prisma.module';
 import { ProductController } from './product.controller';
 import { MarketplaceConnectionController } from './marketplace-connection.controller';
 import { ProductService } from './product.service';
@@ -12,7 +13,7 @@ import { ProductRevisionService } from './product-revision.service';
 import { AiModule } from '../ai/ai.module';
 
 @Module({
-  imports: [AiModule, CommonModule],
+  imports: [AiModule, CommonModule, PrismaModule],
   controllers: [ProductController, MarketplaceConnectionController],
   exports: [ProductRevisionService],
   providers: [MarketplaceConnectionService, ProductService, ProductImportService, ProductXmlFeedService, ProductCatalogService, ProductRevisionService, PrismaService],
