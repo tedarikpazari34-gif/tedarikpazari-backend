@@ -9,6 +9,7 @@ import {
   Body,
 } from '@nestjs/common';
 import { AdminService } from './admin.service';
+import { VerificationService } from '../verification/verification.service';
 import { RejectProductRevisionDto } from './dto/reject-product-revision.dto';
 import { ProductRevisionService } from '../product/product-revision.service';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
@@ -21,6 +22,7 @@ export class AdminController {
   constructor(
     private adminService: AdminService,
     private readonly productRevisionService: ProductRevisionService,
+    private readonly verificationService: VerificationService,
   ) {}
 
   private checkAdmin(req: any) {
@@ -106,6 +108,16 @@ export class AdminController {
   unverifyCompany(@Req() req: any, @Param('id') companyId: string) {
     this.checkAdmin(req);
     return this.adminService.unverifyCompany(companyId);
+  }
+
+  @UseGuards(JwtAuthGuard, AdminGuard)
+  @Get('verification-requests/:id/document-access')
+  verificationDocumentAccess(
+    @Req() req: any,
+    @Param('id') id: string,
+  ) {
+    this.checkAdmin(req);
+    return this.verificationService.getAdminDocumentAccess(id);
   }
 
   @UseGuards(JwtAuthGuard, AdminGuard)

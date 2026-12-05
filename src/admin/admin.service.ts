@@ -157,8 +157,26 @@ export class AdminService {
 
   async listVerificationRequests() {
     return this.prisma.verificationRequest.findMany({
-      include: {
-        company: true,
+      select: {
+        id: true,
+        companyId: true,
+        documentType: true,
+        fileName: true,
+        note: true,
+        adminNote: true,
+        status: true,
+        createdAt: true,
+        reviewedAt: true,
+        company: {
+          select: {
+            id: true,
+            name: true,
+            email: true,
+            phone: true,
+            city: true,
+            verified: true,
+          },
+        },
       },
       orderBy: {
         createdAt: 'desc',

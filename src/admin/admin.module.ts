@@ -1,5 +1,6 @@
 import { Module } from '@nestjs/common';
 import { PrismaModule } from '../prisma/prisma.module';
+import { VerificationModule } from '../verification/verification.module';
 import { ChatModule } from '../chat/chat.module';
 import { ProductModule } from '../product/product.module';
 
@@ -18,7 +19,7 @@ import { AdminIyzicoWebhookController } from './admin-iyzico-webhook.controller'
 import { AdminIyzicoWebhookService } from './admin-iyzico-webhook.service';
 
 @Module({
-  imports: [PrismaModule, ChatModule, ProductModule],
+  imports: [PrismaModule, ChatModule, ProductModule, VerificationModule],
   controllers: [
     AdminController,
     AdminMetricsController,
