@@ -20,8 +20,32 @@ export class MarketplaceConnectionService {
     private readonly productImport: ProductImportService,
   ) {}
 
-  async createTrendyolConnection(
+  createTrendyolConnection(
     user: { role: Role; companyId: string },
+    input: { externalStoreId: string; apiKey: string; apiSecret: string },
+  ) {
+    return this.createConnection(user, MarketplaceProvider.TRENDYOL, 'Trendyol', input);
+  }
+
+  listTrendyolConnections(user: { role: Role; companyId: string }) {
+    return this.listConnections(user, MarketplaceProvider.TRENDYOL);
+  }
+
+  createN11Connection(
+    user: { role: Role; companyId: string },
+    input: { externalStoreId: string; apiKey: string; apiSecret: string },
+  ) {
+    return this.createConnection(user, MarketplaceProvider.N11, 'n11', input);
+  }
+
+  listN11Connections(user: { role: Role; companyId: string }) {
+    return this.listConnections(user, MarketplaceProvider.N11);
+  }
+
+  private async createConnection(
+    user: { role: Role; companyId: string },
+    provider: MarketplaceProvider,
+    label: string,
     input: { externalStoreId: string; apiKey: string; apiSecret: string },
   ) {
     await this.productImport.assertImportAccess(user);
@@ -31,11 +55,11 @@ export class MarketplaceConnectionService {
     const apiSecret = input.apiSecret.trim();
 
     if (!/^[1-9][0-9]{0,19}$/.test(externalStoreId)) {
-      throw new BadRequestException('Geçerli bir Trendyol satıcı numarası girin');
+      throw new BadRequestException(`Geçerli bir ${label} satıcı numarası girin`);
     }
 
     if (!apiKey || !apiSecret || apiKey.length > 512 || apiSecret.length > 512) {
-      throw new BadRequestException('Trendyol API anahtarı ve gizli anahtarı geçersiz');
+      throw new BadRequestException(`${label} API anahtarı ve gizli anahtarı geçersiz`);
     }
 
     const encryptedCredentials = this.sensitiveData.encrypt(
@@ -50,7 +74,7 @@ export class MarketplaceConnectionService {
       return await this.prisma.marketplaceConnection.create({
         data: {
           sellerId: user.companyId,
-          provider: MarketplaceProvider.TRENDYOL,
+          provider,
           externalStoreId,
           encryptedCredentials,
           isEnabled: false,
@@ -68,20 +92,23 @@ export class MarketplaceConnectionService {
         error instanceof Prisma.PrismaClientKnownRequestError &&
         error.code === 'P2002'
       ) {
-        throw new ConflictException('Bu Trendyol mağazası zaten kayıtlı');
+        throw new ConflictException(`Bu ${label} mağazası zaten kayıtlı`);
       }
 
-      throw new InternalServerErrorException('Trendyol mağazası kaydedilemedi');
+      throw new InternalServerErrorException(`${label} mağazası kaydedilemedi`);
     }
   }
 
-  async listTrendyolConnections(user: { role: Role; companyId: string }) {
+  private async listConnections(
+    user: { role: Role; companyId: string },
+    provider: MarketplaceProvider,
+  ) {
     await this.productImport.assertImportAccess(user);
 
     return this.prisma.marketplaceConnection.findMany({
       where: {
         sellerId: user.companyId,
-        provider: MarketplaceProvider.TRENDYOL,
+        provider,
       },
       select: {
         id: true,
@@ -92,6 +119,190 @@ export class MarketplaceConnectionService {
       },
       orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
     });
+  }
+
+  async verifyN11Connection(
+    user: { role: Role; companyId: string },
+    connectionId: string,
+  ) {
+    const { items } = await this.fetchN11Products(user, connectionId, 0, 1);
+    return items.length
+      ? { verified: true }
+      : { verified: false, reason: 'NO_PRODUCTS' };
+  }
+
+  async listN11Products(
+    user: { role: Role; companyId: string },
+    connectionId: string,
+    page: number,
+  ) {
+    if (!Number.isSafeInteger(page) || page < 0 || page > 499) {
+      throw new BadRequestException('Geçersiz ürün sayfası');
+    }
+
+    const size = 20;
+    const { items, totalPages } = await this.fetchN11Products(
+      user, connectionId, page, size,
+    );
+    return { page, items, hasMore: page < 499 && page + 1 < totalPages };
+  }
+
+  async previewN11Product(
+    user: { role: Role; companyId: string },
+    connectionId: string,
+    externalProductId: string,
+    input: {
+      sku: string;
+      categoryPath: string;
+      unitType: string;
+      moq: number;
+      basePrice: number;
+      stockQuantity: number;
+      attributes?: Array<{ attributeCode: string; value: string }>;
+    },
+  ) {
+    if (!/^[1-9][0-9]{0,19}$/.test(externalProductId)) {
+      throw new BadRequestException('Geçersiz n11 ürün numarası');
+    }
+
+    const { items } = await this.fetchN11Products(
+      user, connectionId, 0, 1, externalProductId,
+    );
+    const product = items.find((item) => item.externalProductId === externalProductId);
+    if (!product) {
+      throw new NotFoundException('Seçilen ürün n11 mağazasında bulunamadı');
+    }
+
+    const sku = input.sku.trim().toUpperCase();
+    const attributes = input.attributes?.map((attribute, index) => ({
+      rowNumber: index + 1,
+      raw: {
+        parentSku: sku,
+        attributeCode: attribute.attributeCode.trim(),
+        value: attribute.value.trim(),
+      },
+    }));
+
+    return this.productImport.createMarketplacePreview(user, {
+      sourceLabel: `n11 · Ürün ${externalProductId}`,
+      marketplaceOrigin: {
+        provider: MarketplaceProvider.N11,
+        connectionId,
+        externalProductId,
+      },
+      title: product.title,
+      description: product.description,
+      barcode: product.barcode ?? undefined,
+      sku,
+      categoryPath: input.categoryPath,
+      unitType: input.unitType,
+      moq: input.moq,
+      basePrice: input.basePrice,
+      stockQuantity: input.stockQuantity,
+      ...(attributes?.length ? { relatedRows: { attributes } } : {}),
+    });
+  }
+
+  private async fetchN11Products(
+    user: { role: Role; companyId: string },
+    connectionId: string,
+    page: number,
+    size: number,
+    externalProductId?: string,
+  ) {
+    await this.productImport.assertImportAccess(user);
+    const connection = await this.prisma.marketplaceConnection.findFirst({
+      where: {
+        id: connectionId,
+        sellerId: user.companyId,
+        provider: MarketplaceProvider.N11,
+      },
+      select: { externalStoreId: true, encryptedCredentials: true },
+    });
+
+    if (!connection) {
+      throw new NotFoundException('n11 mağaza kaydı bulunamadı');
+    }
+
+    const { apiKey, apiSecret } = this.readMarketplaceCredentials(
+      connection.encryptedCredentials,
+    );
+    const url = new URL('https://api.n11.com/ms/product-query');
+    url.searchParams.set('page', String(page));
+    url.searchParams.set('size', String(size));
+    url.searchParams.set('sender', 'ALL');
+    if (externalProductId) url.searchParams.set('id', externalProductId);
+
+    let response: Response;
+    try {
+      response = await fetch(url, {
+        method: 'GET',
+        redirect: 'error',
+        signal: AbortSignal.timeout(8000),
+        headers: { appKey: apiKey, appSecret: apiSecret, Accept: 'application/json' },
+      });
+    } catch {
+      throw new BadGatewayException('n11 bağlantısı kurulamadı');
+    }
+
+    if (response.status === 401 || response.status === 403) {
+      throw new BadRequestException('n11 erişimi reddetti. API bilgilerini kontrol edin');
+    }
+    if (response.status === 429) {
+      throw new ServiceUnavailableException('n11 istek sınırına ulaşıldı. Bir süre sonra tekrar deneyin');
+    }
+    if (!response.ok) {
+      throw new BadGatewayException('n11 ürün sorgusu tamamlanamadı');
+    }
+
+    const body = this.asRecord(await response.json().catch(() => null));
+    if (
+      !body ||
+      !Array.isArray(body.content) ||
+      typeof body.totalPages !== 'number' ||
+      !Number.isSafeInteger(body.totalPages) ||
+      body.totalPages < 0
+    ) {
+      throw new BadGatewayException('n11 geçersiz bir ürün listesi yanıtı verdi');
+    }
+
+    const items = body.content.map((entry: unknown) => {
+      const product = this.asRecord(entry);
+      const externalProductId = this.readN11Identifier(product?.n11ProductId);
+      const externalStoreId = this.readN11Identifier(product?.sellerId);
+      if (!product || !externalProductId || !externalStoreId ||
+          typeof product.title !== 'string' || !product.title.trim()) {
+        throw new BadGatewayException('n11 geçersiz ürün bilgisi verdi');
+      }
+      if (externalStoreId !== connection.externalStoreId) {
+        throw new BadRequestException('n11 mağaza numarası API bilgileriyle eşleşmiyor');
+      }
+
+      const { stockCode, barcode, quantity, salePrice, currencyType } = product;
+      return {
+        externalProductId,
+        title: product.title,
+        ...(externalProductId && typeof product.description === 'string'
+          ? { description: product.description } : {}),
+        stockCode: typeof stockCode === 'string' ? stockCode : null,
+        barcode: typeof barcode === 'string' ? barcode : null,
+        sourceStock: typeof quantity === 'number' &&
+          Number.isSafeInteger(quantity) && quantity >= 0 ? quantity : null,
+        sourceSalePrice: typeof salePrice === 'number' &&
+          Number.isFinite(salePrice) && salePrice >= 0 ? salePrice : null,
+        currency: typeof currencyType === 'string' ? currencyType : null,
+      };
+    });
+
+    return { items, totalPages: body.totalPages };
+  }
+
+  private readN11Identifier(value: unknown): string | null {
+    if (typeof value === 'number' && Number.isSafeInteger(value) && value > 0) {
+      return String(value);
+    }
+    return typeof value === 'string' && /^[1-9][0-9]{0,19}$/.test(value)
+      ? value : null;
   }
 
   async verifyTrendyolConnection(
@@ -303,7 +514,7 @@ export class MarketplaceConnectionService {
       throw new NotFoundException('Trendyol mağaza kaydı bulunamadı');
     }
 
-    const credentials = this.readTrendyolCredentials(connection.encryptedCredentials);
+    const credentials = this.readMarketplaceCredentials(connection.encryptedCredentials);
     const url = new URL(
       `/integration/product/sellers/${encodeURIComponent(connection.externalStoreId)}/products/approved`,
       'https://apigw.trendyol.com',
@@ -355,7 +566,7 @@ export class MarketplaceConnectionService {
     };
   }
 
-  private readTrendyolCredentials(encryptedCredentials: string) {
+  private readMarketplaceCredentials(encryptedCredentials: string) {
     if (!this.sensitiveData.isEncrypted(encryptedCredentials)) {
       throw new InternalServerErrorException('Mağaza kimlik bilgileri okunamadı');
     }

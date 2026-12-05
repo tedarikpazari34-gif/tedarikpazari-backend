@@ -30,7 +30,7 @@ import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 import { CompanyStatusGuard } from '../common/company-status/company-status.guard';
 import { MarketplaceConnectionService } from './marketplace-connection.service';
 
-class CreateTrendyolConnectionDto {
+class CreateMarketplaceConnectionDto {
   @IsString()
   @Matches(/^[1-9][0-9]{0,19}$/)
   externalStoreId!: string;
@@ -73,7 +73,7 @@ class TrendyolPreviewAttributeDto {
   value!: string;
 }
 
-class TrendyolProductPreviewDto {
+class MarketplaceProductPreviewDto {
   @IsString()
   @Length(1, 100)
   sku!: string;
@@ -100,19 +100,21 @@ class TrendyolProductPreviewDto {
   @Max(2147483647)
   stockQuantity!: number;
 
-  @IsArray()
-  @ArrayMinSize(1)
-  @ArrayMaxSize(100)
-  @ValidateNested({ each: true })
-  @Type(() => TrendyolPreviewVariantDto)
-  variants!: TrendyolPreviewVariantDto[];
-
   @IsOptional()
   @IsArray()
   @ArrayMaxSize(100)
   @ValidateNested({ each: true })
   @Type(() => TrendyolPreviewAttributeDto)
   attributes?: TrendyolPreviewAttributeDto[];
+}
+
+class TrendyolProductPreviewDto extends MarketplaceProductPreviewDto {
+  @IsArray()
+  @ArrayMinSize(1)
+  @ArrayMaxSize(100)
+  @ValidateNested({ each: true })
+  @Type(() => TrendyolPreviewVariantDto)
+  variants!: TrendyolPreviewVariantDto[];
 }
 
 @Controller('seller/marketplace-connections')
@@ -128,7 +130,7 @@ export class MarketplaceConnectionController {
       forbidNonWhitelisted: true,
       validationError: { target: false, value: false },
     }))
-    input: CreateTrendyolConnectionDto,
+    input: CreateMarketplaceConnectionDto,
   ) {
     return this.connections.createTrendyolConnection(request.user, input);
   }
@@ -137,6 +139,65 @@ export class MarketplaceConnectionController {
   @Header('Cache-Control', 'private, no-store')
   listTrendyolConnections(@Req() request: { user: { role: Role; companyId: string } }) {
     return this.connections.listTrendyolConnections(request.user);
+  }
+
+  @Post('n11')
+  createN11Connection(
+    @Req() request: { user: { role: Role; companyId: string } },
+    @Body(new ValidationPipe({
+      whitelist: true,
+      forbidNonWhitelisted: true,
+      validationError: { target: false, value: false },
+    }))
+    input: CreateMarketplaceConnectionDto,
+  ) {
+    return this.connections.createN11Connection(request.user, input);
+  }
+
+  @Get('n11')
+  @Header('Cache-Control', 'private, no-store')
+  listN11Connections(@Req() request: { user: { role: Role; companyId: string } }) {
+    return this.connections.listN11Connections(request.user);
+  }
+
+  @Get('n11/:connectionId/products')
+  @Header('Cache-Control', 'private, no-store')
+  listN11Products(
+    @Req() request: { user: { role: Role; companyId: string } },
+    @Param('connectionId') connectionId: string,
+    @Query('page') page?: string,
+  ) {
+    return this.connections.listN11Products(
+      request.user,
+      connectionId,
+      page === undefined ? 0 : /^[0-9]+$/.test(page) ? Number(page) : NaN,
+    );
+  }
+
+  @Post('n11/:connectionId/products/:externalProductId/preview')
+  previewN11Product(
+    @Req() request: { user: { role: Role; companyId: string } },
+    @Param('connectionId') connectionId: string,
+    @Param('externalProductId') externalProductId: string,
+    @Body(new ValidationPipe({
+      whitelist: true,
+      forbidNonWhitelisted: true,
+      validationError: { target: false, value: false },
+    }))
+    input: MarketplaceProductPreviewDto,
+  ) {
+    return this.connections.previewN11Product(
+      request.user, connectionId, externalProductId, input,
+    );
+  }
+
+  @Post('n11/:connectionId/verify')
+  @Header('Cache-Control', 'private, no-store')
+  verifyN11Connection(
+    @Req() request: { user: { role: Role; companyId: string } },
+    @Param('connectionId') connectionId: string,
+  ) {
+    return this.connections.verifyN11Connection(request.user, connectionId);
   }
 
   @Get('trendyol/:connectionId/products')

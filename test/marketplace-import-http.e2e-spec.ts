@@ -28,9 +28,17 @@ import { ProductRevisionService } from '../src/product/product-revision.service'
 import { ProductService } from '../src/product/product.service';
 import { ProductXmlFeedService } from '../src/product/product-xml-feed.service';
 
+import { VerificationService } from '../src/verification/verification.service';
+
 jest.setTimeout(30000);
 
-describe.each(['onay', 'ret'] as const)('Izole pazaryeri aktarimi HTTP E2E | %s', decision => {
+describe.each([
+  ['TRENDYOL', 'onay'],
+  ['TRENDYOL', 'ret'],
+  ['N11', 'onay'],
+  ['N11', 'ret'],
+] as const)('Izole pazaryeri aktarimi HTTP E2E | %s | %s', (provider, decision) => {
+  const isN11 = provider === 'N11';
   let app: INestApplication | undefined;
   let prisma: PrismaService | undefined;
   let isolated = false;
@@ -38,14 +46,14 @@ describe.each(['onay', 'ret'] as const)('Izole pazaryeri aktarimi HTTP E2E | %s'
   let jobId: string | undefined;
   const runId = randomUUID();
   const sku = `NEX-E2E-${runId.toUpperCase()}`;
-  const title = `Nex E2E Trendyol ürünü ${runId}`;
+  const title = `Nex E2E ${provider} ürünü ${runId}`;
   const sellerId = 'nex-e2e-company-seller';
   const sellerUserId = 'nex-e2e-user-seller';
   const approvalMessage = `${title} yönetici tarafından onaylandı.`;
   const storeId = `${Date.now()}${decision === 'onay' ? 1 : 2}`;
   const barcode = decision === 'onay' ? '8690000000001' : '8690000000002';
   const rejectionReason = `Test ret gerekçesi ${runId}`;
-  const connectionsPath = '/api/seller/marketplace-connections/trendyol';
+  const connectionsPath = `/api/seller/marketplace-connections/${isN11 ? 'n11' : 'trendyol'}`;
   const jobsPath = '/api/products/bulk-import/jobs';
 
   beforeAll(async () => {
@@ -81,6 +89,34 @@ describe.each(['onay', 'ret'] as const)('Izole pazaryeri aktarimi HTTP E2E | %s'
 
     jest.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
       const upstream = new URL(String(input));
+      if (isN11) {
+        if (
+          upstream.origin !== 'https://api.n11.com' ||
+          upstream.pathname !== '/ms/product-query' ||
+          upstream.searchParams.get('id') !== '42' ||
+          init?.method !== 'GET'
+        ) {
+          throw new Error('Beklenmeyen n11 isteği');
+        }
+        const headers = new Headers(init.headers);
+        if (headers.get('appKey') !== 'fake-key' || headers.get('appSecret') !== 'fake-secret') {
+          throw new Error('Sahte n11 anahtarları eşleşmedi');
+        }
+        return new Response(JSON.stringify({
+          content: [{
+            n11ProductId: 42,
+            sellerId: storeId,
+            title,
+            description: 'Test ürünü',
+            stockCode: sku,
+            quantity: 999,
+            salePrice: 450,
+            currencyType: 'TRY',
+          }],
+          totalPages: 1,
+        }));
+      }
+
       if (
         upstream.origin !== 'https://apigw.trendyol.com' ||
         upstream.pathname !== `/integration/product/sellers/${storeId}/products/approved` ||
@@ -118,6 +154,7 @@ describe.each(['onay', 'ret'] as const)('Izole pazaryeri aktarimi HTTP E2E | %s'
         { provide: AiService, useValue: {} },
         ProductService,
         AdminService,
+        { provide: VerificationService, useValue: {} },
         NotificationService,
         OrderService,
         { provide: ChatGateway, useValue: {} },
@@ -158,7 +195,7 @@ describe.each(['onay', 'ret'] as const)('Izole pazaryeri aktarimi HTTP E2E | %s'
           await tx.order.deleteMany({ where: { sellerId, product: { sellerId, sku } } });
           await tx.product.deleteMany({ where: { sellerId, sku } });
           await tx.marketplaceConnection.deleteMany({
-            where: { sellerId, externalStoreId: storeId, provider: 'TRENDYOL' },
+            where: { sellerId, externalStoreId: storeId, provider },
           });
         });
       }
@@ -195,7 +232,7 @@ describe.each(['onay', 'ret'] as const)('Izole pazaryeri aktarimi HTTP E2E | %s'
       .set('Authorization', `Bearer ${bearer}`)
       .send({ externalStoreId: storeId, apiKey: 'fake-key', apiSecret: 'fake-secret' })
       .expect(201);
-    expect(connection.body).toMatchObject({ provider: 'TRENDYOL', externalStoreId: storeId });
+    expect(connection.body).toMatchObject({ provider, externalStoreId: storeId });
     expect(connection.body).not.toHaveProperty('encryptedCredentials');
     connectionId = connection.body.id;
     expect(typeof connectionId).toBe('string');
@@ -205,7 +242,9 @@ describe.each(['onay', 'ret'] as const)('Izole pazaryeri aktarimi HTTP E2E | %s'
       .send({
         sku, categoryPath: 'Nex E2E Pazaryeri', unitType: 'ADET',
         moq: 12, basePrice: 90, stockQuantity: 36,
-        variants: [{ barcode, sku: `${sku}-MAVI`, price: 95, stockQuantity: 36 }],
+        ...(isN11 ? {} : {
+          variants: [{ barcode, sku: `${sku}-MAVI`, price: 95, stockQuantity: 36 }],
+        }),
       })
       .expect(201);
     jobId = preview.body.id ?? preview.body.jobId ?? preview.body.job?.id;
@@ -228,9 +267,11 @@ describe.each(['onay', 'ret'] as const)('Izole pazaryeri aktarimi HTTP E2E | %s'
     });
     expect(product).toMatchObject({ isApproved: false, moq: 12, stockQuantity: 36 });
     expect(Number(product.basePrice)).toBe(90);
-    expect(product.variants).toHaveLength(1);
-    expect(product.variants[0].stockQuantity).toBe(36);
-    expect(Number(product.variants[0].price)).toBe(95);
+    expect(product.variants).toHaveLength(isN11 ? 0 : 1);
+    if (!isN11) {
+      expect(product.variants[0].stockQuantity).toBe(36);
+      expect(Number(product.variants[0].price)).toBe(95);
+    }
 
     const detailPath = `/api/products/${product.id}`;
     const catalog = () => http.get('/api/products')
@@ -312,6 +353,8 @@ describe.each(['onay', 'ret'] as const)('Izole pazaryeri aktarimi HTTP E2E | %s'
     expect(inbox.body).toContainEqual(expect.objectContaining({ id: notifications[0].id }));
     const approvedCatalog = await catalog();
     expect(approvedCatalog.body).toContainEqual(expect.objectContaining({ id: product.id, moq: 12 }));
+
+    if (isN11) return;
 
     const variantId = product.variants[0].id;
     const createOrder = (quantity: number, expectedTotalAmount: string) =>
