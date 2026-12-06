@@ -119,7 +119,7 @@ class TrendyolProductPreviewDto extends MarketplaceProductPreviewDto {
   variants!: TrendyolPreviewVariantDto[];
 }
 
-class UpdateN11StockDto {
+class UpdateMarketplaceStockDto {
   @ValidateIf((_object, value) => value !== null)
   @IsInt()
   @Min(0)
@@ -135,6 +135,12 @@ class UpdateN11StockDto {
   @Min(0)
   @Max(2147483647)
   newTotalStock!: number;
+}
+
+class UpdateTrendyolStockDto extends UpdateMarketplaceStockDto {
+  @IsString()
+  @Length(1, 100)
+  expectedBarcode!: string;
 }
 
 @Controller('seller/marketplace-connections')
@@ -230,7 +236,7 @@ export class MarketplaceConnectionController {
       forbidNonWhitelisted: true,
       validationError: { target: false, value: false },
     }))
-    input: UpdateN11StockDto,
+    input: UpdateMarketplaceStockDto,
   ) {
     return this.connections.updateN11Stock(request.user, productId, input);
   }
@@ -251,6 +257,22 @@ export class MarketplaceConnectionController {
     @Param('productId') productId: string,
   ) {
     return this.connections.previewTrendyolStock(request.user, productId);
+  }
+
+  @Patch('trendyol/stock/:productId/variants/:variantId')
+  @Header('Cache-Control', 'private, no-store')
+  updateTrendyolStock(
+    @Req() request: { user: { role: Role; companyId: string } },
+    @Param('productId') productId: string,
+    @Param('variantId') variantId: string,
+    @Body(new ValidationPipe({
+      whitelist: true,
+      forbidNonWhitelisted: true,
+      validationError: { target: false, value: false },
+    }))
+    input: UpdateTrendyolStockDto,
+  ) {
+    return this.connections.updateTrendyolStock(request.user, productId, variantId, input);
   }
 
   @Get('trendyol/:connectionId/products')

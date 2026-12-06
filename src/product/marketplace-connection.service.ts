@@ -465,61 +465,8 @@ export class MarketplaceConnectionService {
     user: { role: Role; companyId: string },
     productId: string,
   ) {
-    await this.productImport.assertImportAccess(user);
-
-    const product = await this.prisma.product.findFirst({
-      where: {
-        id: productId,
-        sellerId: user.companyId,
-        archivedAt: null,
-        isApproved: true,
-        marketplaceRejectedAt: null,
-      },
-      select: {
-        id: true,
-        variants: {
-          where: { isActive: true },
-          orderBy: [{ sortOrder: 'asc' }, { id: 'asc' }],
-          select: {
-            id: true,
-            name: true,
-            barcode: true,
-            stockQuantity: true,
-            reservedQuantity: true,
-          },
-        },
-      },
-    });
-    if (!product) {
-      throw new NotFoundException('Onaylı Nex ürünü bulunamadı');
-    }
-    if (!product.variants.length) {
-      throw new BadRequestException('Stok önizlemesi için aktif bir Nex varyantı gerekli');
-    }
-
-    const rows = await this.prisma.productImportRow.findMany({
-      where: {
-        productId: product.id,
-        action: 'NEW',
-        processedAt: { not: null },
-        job: { source: 'API', sellerId: user.companyId },
-      },
-      select: { rawData: true },
-      take: 2,
-    });
-    const origin = this.asRecord(this.asRecord(rows[0]?.rawData)?.marketplaceOrigin);
-    const { connectionId, externalProductId } = origin ?? {};
-    if (
-      rows.length !== 1 ||
-      origin?.provider !== MarketplaceProvider.TRENDYOL ||
-      typeof connectionId !== 'string' ||
-      !connectionId.trim() ||
-      typeof externalProductId !== 'string' ||
-      !/^[1-9][0-9]{0,15}$/.test(externalProductId) ||
-      !Number.isSafeInteger(Number(externalProductId))
-    ) {
-      throw new NotFoundException('Bu ürün için doğrulanabilir Trendyol bağlantısı bulunamadı');
-    }
+    const { product, connectionId, externalProductId } =
+      await this.getTrendyolStockTarget(user, productId);
 
     const body = await this.fetchTrendyolProducts(
       user, connectionId, 0, 1, externalProductId,
@@ -579,6 +526,154 @@ export class MarketplaceConnectionService {
         };
       }),
     };
+  }
+
+  async updateTrendyolStock(
+    user: { role: Role; companyId: string },
+    productId: string,
+    variantId: string,
+    input: {
+      expectedBarcode: string;
+      expectedStock: number | null;
+      expectedReservedQuantity: number;
+      newTotalStock: number;
+    },
+  ) {
+    const { expectedBarcode, expectedStock, expectedReservedQuantity, newTotalStock } = input;
+    const validQuantity = (value: number) =>
+      Number.isInteger(value) && value >= 0 && value <= 2147483647;
+
+    if (
+      typeof expectedBarcode !== 'string' ||
+      !expectedBarcode.trim() ||
+      expectedBarcode.length > 100 ||
+      (expectedStock !== null && !validQuantity(expectedStock)) ||
+      !validQuantity(expectedReservedQuantity) ||
+      !validQuantity(newTotalStock)
+    ) {
+      throw new BadRequestException('Barkod, stok veya rezervasyon değeri geçersiz');
+    }
+
+    const { product, connectionId } = await this.getTrendyolStockTarget(user, productId);
+    const variant = product.variants.find((item) => item.id === variantId);
+    if (!variant) {
+      throw new NotFoundException('Aktif Nex varyantı bulunamadı');
+    }
+
+    const connection = await this.prisma.marketplaceConnection.findFirst({
+      where: {
+        id: connectionId,
+        sellerId: user.companyId,
+        provider: MarketplaceProvider.TRENDYOL,
+      },
+      select: { id: true },
+    });
+    if (!connection) {
+      throw new NotFoundException('Trendyol mağaza kaydı bulunamadı');
+    }
+
+    if (
+      variant.barcode?.trim() !== expectedBarcode ||
+      variant.stockQuantity !== expectedStock ||
+      variant.reservedQuantity !== expectedReservedQuantity
+    ) {
+      throw new ConflictException('Varyant, stok veya rezervasyon değişti. Önizlemeyi yenileyin.');
+    }
+    if (newTotalStock < expectedReservedQuantity) {
+      throw new BadRequestException('Toplam stok siparişlere ayrılan adedin altında olamaz');
+    }
+
+    const updated = await this.prisma.productVariant.updateMany({
+      where: {
+        id: variantId,
+        productId: product.id,
+        isActive: true,
+        barcode: variant.barcode,
+        stockQuantity: expectedStock,
+        reservedQuantity: expectedReservedQuantity,
+        product: {
+          sellerId: user.companyId,
+          archivedAt: null,
+          isApproved: true,
+          marketplaceRejectedAt: null,
+        },
+      },
+      data: { stockQuantity: newTotalStock },
+    });
+    if (updated.count !== 1) {
+      throw new ConflictException('Varyant, stok veya rezervasyon değişti. Önizlemeyi yenileyin.');
+    }
+
+    return {
+      productId: product.id,
+      variantId,
+      stockQuantity: newTotalStock,
+      reservedQuantity: expectedReservedQuantity,
+      availableStock: newTotalStock - expectedReservedQuantity,
+    };
+  }
+
+  private async getTrendyolStockTarget(
+    user: { role: Role; companyId: string },
+    productId: string,
+  ) {
+    await this.productImport.assertImportAccess(user);
+
+    const product = await this.prisma.product.findFirst({
+      where: {
+        id: productId,
+        sellerId: user.companyId,
+        archivedAt: null,
+        isApproved: true,
+        marketplaceRejectedAt: null,
+      },
+      select: {
+        id: true,
+        variants: {
+          where: { isActive: true },
+          orderBy: [{ sortOrder: 'asc' }, { id: 'asc' }],
+          select: {
+            id: true,
+            name: true,
+            barcode: true,
+            stockQuantity: true,
+            reservedQuantity: true,
+          },
+        },
+      },
+    });
+    if (!product) {
+      throw new NotFoundException('Onaylı Nex ürünü bulunamadı');
+    }
+    if (!product.variants.length) {
+      throw new BadRequestException('Stok önizlemesi için aktif bir Nex varyantı gerekli');
+    }
+
+    const rows = await this.prisma.productImportRow.findMany({
+      where: {
+        productId: product.id,
+        action: 'NEW',
+        processedAt: { not: null },
+        job: { source: 'API', sellerId: user.companyId },
+      },
+      select: { rawData: true },
+      take: 2,
+    });
+    const origin = this.asRecord(this.asRecord(rows[0]?.rawData)?.marketplaceOrigin);
+    const { connectionId, externalProductId } = origin ?? {};
+    if (
+      rows.length !== 1 ||
+      origin?.provider !== MarketplaceProvider.TRENDYOL ||
+      typeof connectionId !== 'string' ||
+      !connectionId.trim() ||
+      typeof externalProductId !== 'string' ||
+      !/^[1-9][0-9]{0,15}$/.test(externalProductId) ||
+      !Number.isSafeInteger(Number(externalProductId))
+    ) {
+      throw new NotFoundException('Bu ürün için doğrulanabilir Trendyol bağlantısı bulunamadı');
+    }
+
+    return { product, connectionId, externalProductId };
   }
 
   async listTrendyolProducts(

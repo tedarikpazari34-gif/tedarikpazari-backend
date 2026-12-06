@@ -457,6 +457,48 @@ describe.each([
       .toMatchObject({ stockQuantity: 36, reservedQuantity: 0 });
 
 
+    const updateVariantStock = (
+      targetVariantId: string,
+      expectedBarcode: string,
+      expectedReservedQuantity: number,
+      newTotalStock: number,
+    ) => http.patch(`${connectionsPath}/stock/${product.id}/variants/${targetVariantId}`)
+      .set('Authorization', `Bearer ${bearer}`)
+      .send({ expectedBarcode, expectedStock: 36, expectedReservedQuantity, newTotalStock });
+
+    await updateVariantStock('missing-variant', barcode, 0, 20).expect(404);
+    await updateVariantStock(variantId, 'stale-barcode', 0, 20).expect(409);
+
+    await prisma!.productVariant.update({
+      where: { id: variantId },
+      data: { reservedQuantity: 8 },
+    });
+    await updateVariantStock(variantId, barcode, 0, 20).expect(409);
+    await updateVariantStock(variantId, barcode, 8, 7).expect(400);
+    expect(await prisma!.productVariant.findUniqueOrThrow({ where: { id: variantId } }))
+      .toMatchObject({ stockQuantity: 36, reservedQuantity: 8 });
+
+    const updatedVariantStock = await updateVariantStock(variantId, barcode, 8, 20).expect(200);
+    expect(updatedVariantStock.body).toEqual({
+      productId: product.id,
+      variantId,
+      stockQuantity: 20,
+      reservedQuantity: 8,
+      availableStock: 12,
+    });
+
+    await updateVariantStock(variantId, barcode, 8, 21).expect(409);
+    const savedVariant = await prisma!.productVariant.findUniqueOrThrow({ where: { id: variantId } });
+    expect(savedVariant).toMatchObject({ stockQuantity: 20, reservedQuantity: 8 });
+    expect(Number(savedVariant.price)).toBe(95);
+    expect(await prisma!.product.findUniqueOrThrow({ where: { id: product.id } }))
+      .toMatchObject({ stockQuantity: 36, reservedQuantity: 0 });
+
+    await prisma!.productVariant.update({
+      where: { id: variantId },
+      data: { stockQuantity: 36, reservedQuantity: 0 },
+    });
+
     const createOrder = (quantity: number, expectedTotalAmount: string) =>
       http.post('/api/orders/direct')
         .set('Authorization', `Bearer ${buyerBearer}`)
