@@ -282,6 +282,19 @@ describe.each([
       .set('Authorization', `Bearer ${bearer}`)
       .expect(200);
 
+    if (isN11) {
+      const sellerProducts = await http.get('/api/products/mine')
+        .set('Authorization', `Bearer ${bearer}`)
+        .expect(200);
+      expect(sellerProducts.body).toContainEqual(expect.objectContaining({
+        id: product.id,
+        n11StockPreviewAvailable: false,
+      }));
+      await http.get(`${connectionsPath}/stock-preview/${product.id}`)
+        .set('Authorization', `Bearer ${bearer}`)
+        .expect(404);
+    }
+
     const pendingCatalog = await catalog();
     expect(pendingCatalog.body).not.toContainEqual(expect.objectContaining({ id: product.id }));
     await http.get(detailPath)
@@ -354,7 +367,30 @@ describe.each([
     const approvedCatalog = await catalog();
     expect(approvedCatalog.body).toContainEqual(expect.objectContaining({ id: product.id, moq: 12 }));
 
-    if (isN11) return;
+    if (isN11) {
+      const sellerProducts = await http.get('/api/products/mine')
+        .set('Authorization', `Bearer ${bearer}`)
+        .expect(200);
+      expect(sellerProducts.body).toContainEqual(expect.objectContaining({
+        id: product.id,
+        n11StockPreviewAvailable: true,
+      }));
+
+      const stockPreview = await http.get(`${connectionsPath}/stock-preview/${product.id}`)
+        .set('Authorization', `Bearer ${bearer}`)
+        .expect(200);
+      expect(stockPreview.body).toEqual({
+        productId: product.id,
+        currentStock: 36,
+        sourceStock: 999,
+        reservedQuantity: 0,
+        difference: 963,
+        belowReservation: false,
+      });
+      expect(await prisma!.product.findUniqueOrThrow({ where: { id: product.id } }))
+        .toMatchObject({ stockQuantity: 36, reservedQuantity: 0 });
+      return;
+    }
 
     const variantId = product.variants[0].id;
     const createOrder = (quantity: number, expectedTotalAmount: string) =>

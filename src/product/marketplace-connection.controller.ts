@@ -191,6 +191,15 @@ export class MarketplaceConnectionController {
     );
   }
 
+  @Get('n11/stock-preview/:productId')
+  @Header('Cache-Control', 'private, no-store')
+  previewN11Stock(
+    @Req() request: { user: { role: Role; companyId: string } },
+    @Param('productId') productId: string,
+  ) {
+    return this.connections.previewN11Stock(request.user, productId);
+  }
+
   @Post('n11/:connectionId/verify')
   @Header('Cache-Control', 'private, no-store')
   verifyN11Connection(

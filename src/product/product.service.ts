@@ -430,7 +430,7 @@ export class ProductService {
       throw new ForbiddenException('Sadece SELLER kendi ürünlerini görebilir');
     }
 
-    return this.prisma.product.findMany({
+    const products = await this.prisma.product.findMany({
       where: {
         sellerId: user.companyId,
         archivedAt: null,
@@ -469,6 +469,21 @@ export class ProductService {
       },
       orderBy: { createdAt: 'desc' },
     });
+
+    const candidates = products.filter((item) =>
+      item.isApproved && !item.marketplaceRejectedAt && item.variants.length === 0,
+    );
+    const itemsWithOrigin = await withMarketplaceOrigin(this.prisma, candidates);
+    const n11ProductIds = new Set(
+      itemsWithOrigin
+        .filter((item) => item.marketplaceProvider === 'N11')
+        .map((item) => item.id),
+    );
+
+    return products.map((item) => ({
+      ...item,
+      n11StockPreviewAvailable: n11ProductIds.has(item.id),
+    }));
   }
 
   async getMineOne(user: any, productId: string) {

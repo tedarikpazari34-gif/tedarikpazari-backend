@@ -147,6 +147,81 @@ export class MarketplaceConnectionService {
     return { page, items, hasMore: page < 499 && page + 1 < totalPages };
   }
 
+  async previewN11Stock(
+    user: { role: Role; companyId: string },
+    productId: string,
+  ) {
+    await this.productImport.assertImportAccess(user);
+
+    const product = await this.prisma.product.findFirst({
+      where: {
+        id: productId,
+        sellerId: user.companyId,
+        archivedAt: null,
+        isApproved: true,
+        marketplaceRejectedAt: null,
+      },
+      select: {
+        id: true,
+        stockQuantity: true,
+        reservedQuantity: true,
+        _count: { select: { variants: true } },
+      },
+    });
+    if (!product) {
+      throw new NotFoundException('Onaylı Nex ürünü bulunamadı');
+    }
+    if (product._count.variants > 0) {
+      throw new BadRequestException('Bu stok önizlemesi varyantsız ürünler için kullanılabilir');
+    }
+
+    const origins = await this.prisma.productImportRow.findMany({
+      where: {
+        productId: product.id,
+        action: 'NEW',
+        processedAt: { not: null },
+        job: { source: 'API', sellerId: user.companyId },
+      },
+      select: { rawData: true },
+      take: 2,
+    });
+
+    const raw = this.asRecord(origins[0]?.rawData);
+    const origin = this.asRecord(raw?.marketplaceOrigin);
+    const externalProductId = this.readN11Identifier(origin?.externalProductId);
+    const connectionId = origin?.connectionId;
+    if (
+      origins.length !== 1 ||
+      origin?.provider !== MarketplaceProvider.N11 ||
+      typeof connectionId !== 'string' ||
+      !connectionId.trim() ||
+      !externalProductId
+    ) {
+      throw new NotFoundException('Bu ürün için doğrulanabilir n11 bağlantısı bulunamadı');
+    }
+
+    const { items } = await this.fetchN11Products(
+      user, connectionId, 0, 1, externalProductId,
+    );
+    const source = items.find((item) => item.externalProductId === externalProductId);
+    if (!source) {
+      throw new NotFoundException('Eşleşen ürün n11 mağazasında bulunamadı');
+    }
+
+    const sourceStock = source.sourceStock !== null && source.sourceStock <= 2147483647
+      ? source.sourceStock : null;
+    return {
+      productId: product.id,
+      sourceStock,
+      currentStock: product.stockQuantity,
+      reservedQuantity: product.reservedQuantity,
+      difference: sourceStock === null || product.stockQuantity === null
+        ? null : sourceStock - product.stockQuantity,
+      belowReservation: sourceStock === null
+        ? null : sourceStock < product.reservedQuantity,
+    };
+  }
+
   async previewN11Product(
     user: { role: Role; companyId: string },
     connectionId: string,
