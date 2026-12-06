@@ -6,6 +6,7 @@ import {
   Param,
   Patch,
   Post,
+  Put,
   Query,
   Req,
   UseGuards,
@@ -17,6 +18,7 @@ import {
   ArrayMaxSize,
   ArrayMinSize,
   IsArray,
+  IsBoolean,
   IsInt,
   IsNumber,
   IsOptional,
@@ -143,10 +145,44 @@ class UpdateTrendyolStockDto extends UpdateMarketplaceStockDto {
   expectedBarcode!: string;
 }
 
+class MarketplaceStockCheckSettingsDto {
+  @IsBoolean()
+  isActive!: boolean;
+
+  @IsInt()
+  @Min(30)
+  @Max(1440)
+  intervalMinutes!: number;
+}
+
 @Controller('seller/marketplace-connections')
 @UseGuards(JwtAuthGuard, CompanyStatusGuard)
 export class MarketplaceConnectionController {
   constructor(private readonly connections: MarketplaceConnectionService) {}
+
+  @Get(':connectionId/stock-check-settings')
+  @Header('Cache-Control', 'private, no-store')
+  getStockCheckSettings(
+    @Req() request: { user: { role: Role; companyId: string } },
+    @Param('connectionId') connectionId: string,
+  ) {
+    return this.connections.getStockCheckSettings(request.user, connectionId);
+  }
+
+  @Put(':connectionId/stock-check-settings')
+  @Header('Cache-Control', 'private, no-store')
+  setStockCheckSettings(
+    @Req() request: { user: { role: Role; companyId: string } },
+    @Param('connectionId') connectionId: string,
+    @Body(new ValidationPipe({
+      whitelist: true,
+      forbidNonWhitelisted: true,
+      validationError: { target: false, value: false },
+    }))
+    input: MarketplaceStockCheckSettingsDto,
+  ) {
+    return this.connections.setStockCheckSettings(request.user, connectionId, input);
+  }
 
   @Post('trendyol')
   createTrendyolConnection(

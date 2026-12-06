@@ -1469,5 +1469,24 @@ model MarketplaceConnection {
 
   seller Company @relation(fields: [sellerId], references: [id])
 
+  stockCheck MarketplaceStockCheck?
+
   @@unique([sellerId, provider, externalStoreId])
+}
+
+model MarketplaceStockCheck {
+  connectionId      String    @id
+  isActive          Boolean   @default(false)
+  intervalMinutes   Int       @default(60)
+  nextCheckAt       DateTime?
+  lastCheckedAt     DateTime?
+  lastAttemptAt     DateTime?
+  lastErrorCode     String?
+  lastResult        Json?
+  lockToken         String?
+  lockExpiresAt     DateTime?
+
+  connection MarketplaceConnection @relation(fields: [connectionId], references: [id], onDelete: Cascade)
+
+  @@index([isActive, nextCheckAt])
 }

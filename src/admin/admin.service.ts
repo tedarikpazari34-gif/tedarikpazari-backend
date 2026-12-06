@@ -155,6 +155,32 @@ export class AdminService {
     });
   }
 
+  async listMarketplaceStockChecks() {
+    const limit = 50;
+    const rows = await this.prisma.marketplaceStockCheck.findMany({
+      orderBy: [{ lastAttemptAt: { sort: 'desc', nulls: 'last' } }, { connectionId: 'asc' }],
+      take: limit + 1,
+      select: {
+        connectionId: true,
+        isActive: true,
+        intervalMinutes: true,
+        nextCheckAt: true,
+        lastAttemptAt: true,
+        lastCheckedAt: true,
+        lastErrorCode: true,
+        connection: {
+          select: {
+            provider: true,
+            externalStoreId: true,
+            seller: { select: { id: true, name: true } },
+          },
+        },
+      },
+    });
+
+    return { items: rows.slice(0, limit), hasMore: rows.length > limit };
+  }
+
   async listVerificationRequests() {
     return this.prisma.verificationRequest.findMany({
       select: {

@@ -121,6 +121,13 @@ export class AdminController {
   }
 
   @UseGuards(JwtAuthGuard, AdminGuard)
+  @Get('marketplace-stock-checks')
+  listMarketplaceStockChecks(@Req() req: any) {
+    this.checkAdmin(req);
+    return this.adminService.listMarketplaceStockChecks();
+  }
+
+  @UseGuards(JwtAuthGuard, AdminGuard)
   @Get('verification-requests')
   @ApiOperation({
     summary: 'List company verification requests (ADMIN)',

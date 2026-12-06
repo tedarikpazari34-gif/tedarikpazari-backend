@@ -1,5 +1,9 @@
+import { randomUUID } from 'node:crypto';
+import { Cron, CronExpression } from '@nestjs/schedule';
 import {
   BadRequestException,
+  HttpException,
+  Logger,
   ConflictException,
   BadGatewayException,
   NotFoundException,
@@ -14,6 +18,8 @@ import { ProductImportService } from './product-import.service';
 
 @Injectable()
 export class MarketplaceConnectionService {
+  private readonly stockCheckLogger = new Logger(MarketplaceConnectionService.name);
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly sensitiveData: SensitiveDataService,
@@ -145,6 +151,283 @@ export class MarketplaceConnectionService {
       user, connectionId, page, size,
     );
     return { page, items, hasMore: page < 499 && page + 1 < totalPages };
+  }
+
+  @Cron(CronExpression.EVERY_10_MINUTES)
+  async runDueStockChecks() {
+    const now = new Date();
+    const due = await this.prisma.marketplaceStockCheck.findMany({
+      where: {
+        isActive: true,
+        nextCheckAt: { lte: now },
+        OR: [{ lockExpiresAt: null }, { lockExpiresAt: { lte: now } }],
+        connection: {
+          provider: { in: [MarketplaceProvider.N11, MarketplaceProvider.TRENDYOL] },
+        },
+      },
+      orderBy: [{ nextCheckAt: 'asc' }, { connectionId: 'asc' }],
+      take: 5,
+      select: {
+        connectionId: true,
+        intervalMinutes: true,
+        nextCheckAt: true,
+        connection: { select: { sellerId: true, provider: true } },
+      },
+    });
+
+    for (const check of due) {
+      const token = randomUUID();
+      const startedAt = new Date();
+      const where = {
+        connectionId: check.connectionId,
+        isActive: true,
+        nextCheckAt: check.nextCheckAt,
+        intervalMinutes: check.intervalMinutes,
+      };
+
+      try {
+        const claimed = await this.prisma.marketplaceStockCheck.updateMany({
+          where: {
+            ...where,
+            OR: [{ lockExpiresAt: null }, { lockExpiresAt: { lte: startedAt } }],
+          },
+          data: {
+            lockToken: token,
+            lockExpiresAt: new Date(startedAt.getTime() + 60_000),
+            lastAttemptAt: startedAt,
+          },
+        });
+        if (claimed.count !== 1) continue;
+
+        const owned = { ...where, lockToken: token };
+        const nextCheckAt = () =>
+          new Date(Date.now() + check.intervalMinutes * 60_000);
+
+        try {
+          const result = await this.collectStockCheckResult(
+            check.connectionId,
+            check.connection,
+            async () => {
+              const current = new Date();
+              const renewed = await this.prisma.marketplaceStockCheck.updateMany({
+                where: { ...owned, lockExpiresAt: { gt: current } },
+                data: { lockExpiresAt: new Date(current.getTime() + 60_000) },
+              });
+              return renewed.count === 1;
+            },
+          );
+          if (result) {
+            await this.prisma.marketplaceStockCheck.updateMany({
+              where: { ...owned, lockExpiresAt: { gt: new Date() } },
+              data: {
+                lastCheckedAt: new Date(),
+                lastErrorCode: null,
+                lastResult: result,
+                nextCheckAt: nextCheckAt(),
+              },
+            });
+          }
+        } catch (error) {
+          const status = error instanceof HttpException ? error.getStatus() : null;
+          await this.prisma.marketplaceStockCheck.updateMany({
+            where: { ...owned, lockExpiresAt: { gt: new Date() } },
+            data: {
+              lastErrorCode: status === null ? 'CHECK_FAILED' : `HTTP_${status}`,
+              nextCheckAt: nextCheckAt(),
+            },
+          });
+        } finally {
+          await this.prisma.marketplaceStockCheck.updateMany({
+            where: { connectionId: check.connectionId, lockToken: token },
+            data: { lockToken: null, lockExpiresAt: null },
+          });
+        }
+      } catch {
+        this.stockCheckLogger.warn('Mağaza stok kontrolü durumu kaydedilemedi.');
+      }
+    }
+  }
+
+  private async collectStockCheckResult(
+    connectionId: string,
+    connection: { sellerId: string; provider: MarketplaceProvider },
+    renewLease: () => Promise<boolean>,
+  ) {
+    const user = { role: Role.SELLER, companyId: connection.sellerId };
+    await this.productImport.assertImportAccess(user);
+
+    const isN11 = connection.provider === MarketplaceProvider.N11;
+    const imported = await this.prisma.productImportRow.findMany({
+      where: {
+        action: 'NEW',
+        processedAt: { not: null },
+        productId: { not: null },
+        job: { source: 'API', sellerId: user.companyId },
+        AND: [
+          { rawData: { path: ['marketplaceOrigin', 'connectionId'], equals: connectionId } },
+          { rawData: { path: ['marketplaceOrigin', 'provider'], equals: connection.provider } },
+        ],
+      },
+      distinct: ['productId'],
+      select: { productId: true },
+    });
+    const productIds = imported.flatMap(({ productId }) => productId ? [productId] : []);
+    const products = await this.prisma.product.findMany({
+      where: {
+        id: { in: productIds },
+        sellerId: user.companyId,
+        archivedAt: null,
+        isApproved: true,
+        marketplaceRejectedAt: null,
+        variants: isN11 ? { none: {} } : { some: { isActive: true } },
+      },
+      select: { id: true, title: true },
+      orderBy: { id: 'asc' },
+    });
+
+    const differences: Array<{
+      productId: string;
+      title: string;
+      variantName: string | null;
+      currentStock: number | null;
+      sourceStock: number;
+      reservedQuantity: number;
+      difference: number | null;
+      belowReservation: boolean;
+    }> = [];
+    let checkedItems = 0;
+    let differenceCount = 0;
+    let unavailableCount = 0;
+
+    for (const product of products) {
+      if (!(await renewLease())) return null;
+
+      const rows = isN11
+        ? [{ ...await this.previewN11Stock(user, product.id), name: null }]
+        : (await this.previewTrendyolStock(user, product.id)).variants;
+
+      for (const row of rows) {
+        if (row.sourceStock === null) {
+          unavailableCount += 1;
+          continue;
+        }
+
+        checkedItems += 1;
+        if (row.difference === 0 && row.belowReservation !== true) continue;
+
+        differenceCount += 1;
+        if (differences.length < 50) {
+          differences.push({
+            productId: product.id,
+            title: product.title,
+            variantName: row.name,
+            currentStock: row.currentStock,
+            sourceStock: row.sourceStock,
+            reservedQuantity: row.reservedQuantity,
+            difference: row.difference,
+            belowReservation: row.belowReservation === true,
+          });
+        }
+      }
+    }
+
+    return { checkedProducts: products.length, checkedItems, differenceCount, unavailableCount, differences };
+  }
+
+  async getStockCheckSettings(
+    user: { role: Role; companyId: string },
+    connectionId: string,
+  ) {
+    await this.productImport.assertImportAccess(user);
+
+    const connection = await this.prisma.marketplaceConnection.findFirst({
+      where: {
+        id: connectionId,
+        sellerId: user.companyId,
+        provider: { in: [MarketplaceProvider.N11, MarketplaceProvider.TRENDYOL] },
+      },
+      select: {
+        id: true,
+        stockCheck: {
+          select: {
+            connectionId: true,
+            isActive: true,
+            intervalMinutes: true,
+            nextCheckAt: true,
+            lastCheckedAt: true,
+            lastAttemptAt: true,
+            lastErrorCode: true,
+            lastResult: true,
+          },
+        },
+      },
+    });
+    if (!connection) {
+      throw new NotFoundException('Pazaryeri mağaza bağlantısı bulunamadı');
+    }
+
+    return connection.stockCheck ?? {
+      connectionId: connection.id,
+      isActive: false,
+      intervalMinutes: 60,
+      nextCheckAt: null,
+      lastCheckedAt: null,
+      lastAttemptAt: null,
+      lastErrorCode: null,
+      lastResult: null,
+    };
+  }
+
+  async setStockCheckSettings(
+    user: { role: Role; companyId: string },
+    connectionId: string,
+    input: { isActive: boolean; intervalMinutes: number },
+  ) {
+    await this.productImport.assertImportAccess(user);
+
+    const { isActive, intervalMinutes } = input;
+    if (
+      typeof isActive !== 'boolean' ||
+      !Number.isInteger(intervalMinutes) ||
+      intervalMinutes < 30 ||
+      intervalMinutes > 1440
+    ) {
+      throw new BadRequestException('Stok kontrolü aralığı 30–1440 dakika olmalıdır');
+    }
+
+    const connection = await this.prisma.marketplaceConnection.findFirst({
+      where: {
+        id: connectionId,
+        sellerId: user.companyId,
+        provider: { in: [MarketplaceProvider.N11, MarketplaceProvider.TRENDYOL] },
+      },
+      select: { id: true },
+    });
+    if (!connection) {
+      throw new NotFoundException('Pazaryeri mağaza bağlantısı bulunamadı');
+    }
+
+    const settings = {
+      isActive,
+      intervalMinutes,
+      nextCheckAt: isActive ? new Date(Date.now() + intervalMinutes * 60_000) : null,
+    };
+
+    return this.prisma.marketplaceStockCheck.upsert({
+      where: { connectionId: connection.id },
+      create: { connectionId: connection.id, ...settings },
+      update: settings,
+      select: {
+        connectionId: true,
+        isActive: true,
+        intervalMinutes: true,
+        nextCheckAt: true,
+        lastCheckedAt: true,
+        lastAttemptAt: true,
+        lastErrorCode: true,
+        lastResult: true,
+      },
+    });
   }
 
   async previewN11Stock(

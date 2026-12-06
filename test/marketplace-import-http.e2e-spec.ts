@@ -237,6 +237,36 @@ describe.each([
     connectionId = connection.body.id;
     expect(typeof connectionId).toBe('string');
 
+    const settingsPath =
+      `/api/seller/marketplace-connections/${connectionId}/stock-check-settings`;
+
+    await http.put(settingsPath)
+      .set('Authorization', `Bearer ${buyerBearer}`)
+      .send({ isActive: true, intervalMinutes: 60 })
+      .expect(403);
+
+    await http.put(settingsPath)
+      .set('Authorization', `Bearer ${bearer}`)
+      .send({ isActive: true, intervalMinutes: 29 })
+      .expect(400);
+
+    const enabled = await http.put(settingsPath)
+      .set('Authorization', `Bearer ${bearer}`)
+      .send({ isActive: true, intervalMinutes: 60 })
+      .expect(200);
+    expect(enabled.body).toMatchObject({
+      connectionId, isActive: true, intervalMinutes: 60, lastCheckedAt: null,
+    });
+    expect(Date.parse(enabled.body.nextCheckAt)).toBeGreaterThan(Date.now());
+    expect(enabled.body).not.toHaveProperty('lockToken');
+
+    const disabled = await http.put(settingsPath)
+      .set('Authorization', `Bearer ${bearer}`)
+      .send({ isActive: false, intervalMinutes: 60 })
+      .expect(200);
+    expect(disabled.body).toMatchObject({ connectionId, isActive: false, nextCheckAt: null });
+
+
     const preview = await http.post(`${connectionsPath}/${connectionId}/products/42/preview`)
       .set('Authorization', `Bearer ${bearer}`)
       .send({
@@ -372,6 +402,134 @@ describe.each([
     expect(inbox.body).toContainEqual(expect.objectContaining({ id: notifications[0].id }));
     const approvedCatalog = await catalog();
     expect(approvedCatalog.body).toContainEqual(expect.objectContaining({ id: product.id, moq: 12 }));
+
+    const scheduledStockChecks = app!.get(MarketplaceConnectionService);
+    await http.put(settingsPath)
+      .set('Authorization', `Bearer ${bearer}`)
+      .send({ isActive: true, intervalMinutes: 60 })
+      .expect(200);
+
+    await prisma!.marketplaceStockCheck.update({
+      where: { connectionId },
+      data: { nextCheckAt: new Date(Date.now() - 1000) },
+    });
+
+    const upstream = jest.mocked(globalThis.fetch);
+    const requestCount = upstream.mock.calls.length;
+    await Promise.all([
+      scheduledStockChecks.runDueStockChecks(),
+      scheduledStockChecks.runDueStockChecks(),
+    ]);
+    expect(upstream.mock.calls.length - requestCount).toBe(1);
+
+    const scheduledResult = await prisma!.marketplaceStockCheck.findUniqueOrThrow({
+      where: { connectionId },
+    });
+    expect(scheduledResult).toMatchObject({
+      lastAttemptAt: expect.any(Date),
+      lastCheckedAt: expect.any(Date),
+      lastErrorCode: null,
+      lockToken: null,
+      lockExpiresAt: null,
+      lastResult: {
+        checkedProducts: 1,
+        checkedItems: 1,
+        differenceCount: 1,
+        unavailableCount: 0,
+        differences: [expect.objectContaining({
+          productId: product.id,
+          currentStock: 36,
+          sourceStock: 999,
+          reservedQuantity: 0,
+          difference: 963,
+        })],
+      },
+    });
+    expect(scheduledResult.nextCheckAt!.getTime()).toBeGreaterThan(Date.now());
+
+    const buyerAfterCheck = await http.get(detailPath)
+      .set('Authorization', `Bearer ${buyerBearer}`)
+      .expect(200);
+    const beforeStock = isN11 ? detail.body.availableStock : detail.body.variants[0].availableStock;
+    const afterStock = isN11
+      ? buyerAfterCheck.body.availableStock
+      : buyerAfterCheck.body.variants[0].availableStock;
+    expect(beforeStock).toBe(36);
+    expect(afterStock).toBe(beforeStock);
+    expect(buyerAfterCheck.body).not.toHaveProperty('lastResult');
+
+    await http.put(settingsPath)
+      .set('Authorization', `Bearer ${bearer}`)
+      .send({ isActive: false, intervalMinutes: 60 })
+      .expect(200);
+    const adminStockChecksPath = '/api/admin/marketplace-stock-checks';
+    const sellerResult = await http.get(settingsPath)
+      .set('Authorization', `Bearer ${bearer}`)
+      .expect(200);
+    expect(sellerResult.body).toMatchObject({
+      connectionId,
+      isActive: false,
+      lastErrorCode: null,
+      lastResult: scheduledResult.lastResult,
+    });
+    expect(sellerResult.body).not.toHaveProperty('lockToken');
+
+    await http.get(settingsPath)
+      .set('Authorization', `Bearer ${buyerBearer}`)
+      .expect(403);
+    for (const token of [bearer, buyerBearer]) {
+      await http.get(adminStockChecksPath)
+        .set('Authorization', `Bearer ${token}`)
+        .expect(403);
+    }
+
+    const adminResult = await http.get(adminStockChecksPath)
+      .set('Authorization', `Bearer ${adminBearer}`)
+      .expect(200);
+    const adminRow = adminResult.body.items.find((item: { connectionId: string }) =>
+      item.connectionId === connectionId,
+    );
+    expect(adminRow).toMatchObject({
+      connectionId,
+      isActive: false,
+      lastErrorCode: null,
+      connection: { provider: isN11 ? 'N11' : 'TRENDYOL' },
+    });
+    expect(adminRow).not.toHaveProperty('lastResult');
+    expect(adminRow).not.toHaveProperty('lockToken');
+    expect(adminRow.connection).not.toHaveProperty('encryptedCredentials');
+
+    await prisma!.marketplaceStockCheck.update({
+      where: { connectionId },
+      data: { isActive: true, nextCheckAt: new Date(Date.now() - 1000) },
+    });
+    upstream.mockRejectedValueOnce(new Error('Sahte pazaryeri bağlantı hatası'));
+    await scheduledStockChecks.runDueStockChecks();
+
+    const failedResult = await http.get(settingsPath)
+      .set('Authorization', `Bearer ${bearer}`)
+      .expect(200);
+    expect(failedResult.body).toMatchObject({
+      lastErrorCode: 'HTTP_502',
+      lastCheckedAt: scheduledResult.lastCheckedAt!.toISOString(),
+      lastResult: scheduledResult.lastResult,
+    });
+    const adminAfterFailure = await http.get(adminStockChecksPath)
+      .set('Authorization', `Bearer ${adminBearer}`)
+      .expect(200);
+    expect(adminAfterFailure.body.items).toContainEqual(expect.objectContaining({
+      connectionId,
+      lastErrorCode: 'HTTP_502',
+    }));
+
+    await http.put(settingsPath)
+      .set('Authorization', `Bearer ${bearer}`)
+      .send({ isActive: false, intervalMinutes: 60 })
+      .expect(200);
+
+    const disabledRequestCount = upstream.mock.calls.length;
+    await scheduledStockChecks.runDueStockChecks();
+    expect(upstream.mock.calls.length).toBe(disabledRequestCount);
 
     if (isN11) {
       const sellerProducts = await http.get('/api/products/mine')
