@@ -388,6 +388,126 @@ export class MarketplaceConnectionService {
     return { verified: true };
   }
 
+  async previewTrendyolStock(
+    user: { role: Role; companyId: string },
+    productId: string,
+  ) {
+    await this.productImport.assertImportAccess(user);
+
+    const product = await this.prisma.product.findFirst({
+      where: {
+        id: productId,
+        sellerId: user.companyId,
+        archivedAt: null,
+        isApproved: true,
+        marketplaceRejectedAt: null,
+      },
+      select: {
+        id: true,
+        variants: {
+          where: { isActive: true },
+          orderBy: [{ sortOrder: 'asc' }, { id: 'asc' }],
+          select: {
+            id: true,
+            name: true,
+            barcode: true,
+            stockQuantity: true,
+            reservedQuantity: true,
+          },
+        },
+      },
+    });
+    if (!product) {
+      throw new NotFoundException('Onaylı Nex ürünü bulunamadı');
+    }
+    if (!product.variants.length) {
+      throw new BadRequestException('Stok önizlemesi için aktif bir Nex varyantı gerekli');
+    }
+
+    const rows = await this.prisma.productImportRow.findMany({
+      where: {
+        productId: product.id,
+        action: 'NEW',
+        processedAt: { not: null },
+        job: { source: 'API', sellerId: user.companyId },
+      },
+      select: { rawData: true },
+      take: 2,
+    });
+    const origin = this.asRecord(this.asRecord(rows[0]?.rawData)?.marketplaceOrigin);
+    const { connectionId, externalProductId } = origin ?? {};
+    if (
+      rows.length !== 1 ||
+      origin?.provider !== MarketplaceProvider.TRENDYOL ||
+      typeof connectionId !== 'string' ||
+      !connectionId.trim() ||
+      typeof externalProductId !== 'string' ||
+      !/^[1-9][0-9]{0,15}$/.test(externalProductId) ||
+      !Number.isSafeInteger(Number(externalProductId))
+    ) {
+      throw new NotFoundException('Bu ürün için doğrulanabilir Trendyol bağlantısı bulunamadı');
+    }
+
+    const body = await this.fetchTrendyolProducts(
+      user, connectionId, 0, 1, externalProductId,
+    );
+    const matches = body.content.map((entry) => this.asRecord(entry))
+      .filter((entry) => entry?.contentId === Number(externalProductId));
+    if (matches.length !== 1) {
+      throw new NotFoundException('Eşleşen ürün Trendyol mağazasında bulunamadı');
+    }
+
+    const sourceVariants = matches[0]?.variants;
+    if (!Array.isArray(sourceVariants)) {
+      throw new BadGatewayException('Trendyol geçersiz varyant bilgisi verdi');
+    }
+
+    const stockByBarcode = new Map<string, number | null>();
+    const duplicateSourceBarcodes = new Set<string>();
+    for (const entry of sourceVariants) {
+      const variant = this.asRecord(entry);
+      const barcode = typeof variant?.barcode === 'string' ? variant.barcode.trim() : '';
+      if (!barcode) continue;
+      if (stockByBarcode.has(barcode)) duplicateSourceBarcodes.add(barcode);
+      const stock = this.asRecord(variant?.stock)?.quantity;
+      stockByBarcode.set(barcode, typeof stock === 'number' &&
+        Number.isSafeInteger(stock) && stock >= 0 && stock <= 2147483647
+        ? stock : null);
+    }
+
+    const localCounts = new Map<string, number>();
+    for (const variant of product.variants) {
+      const barcode = variant.barcode?.trim();
+      if (barcode) localCounts.set(barcode, (localCounts.get(barcode) ?? 0) + 1);
+    }
+
+    return {
+      productId: product.id,
+      variants: product.variants.map((variant) => {
+        const barcode = variant.barcode?.trim() || null;
+        const matched = barcode !== null &&
+          localCounts.get(barcode) === 1 &&
+          !duplicateSourceBarcodes.has(barcode) &&
+          stockByBarcode.has(barcode);
+        const sourceStock = matched && barcode ? stockByBarcode.get(barcode) ?? null : null;
+
+        return {
+          variantId: variant.id,
+          name: variant.name,
+          barcode,
+          matched,
+          currentStock: variant.stockQuantity,
+          sourceStock,
+          reservedQuantity: variant.reservedQuantity,
+          difference: sourceStock === null || variant.stockQuantity === null
+            ? null : sourceStock - variant.stockQuantity,
+          belowReservation: sourceStock === null
+            ? null : sourceStock < variant.reservedQuantity,
+        };
+      }),
+    };
+  }
+
   async listTrendyolProducts(
     user: { role: Role; companyId: string },
     connectionId: string,

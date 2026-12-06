@@ -209,6 +209,15 @@ export class MarketplaceConnectionController {
     return this.connections.verifyN11Connection(request.user, connectionId);
   }
 
+  @Get('trendyol/stock-preview/:productId')
+  @Header('Cache-Control', 'private, no-store')
+  previewTrendyolStock(
+    @Req() request: { user: { role: Role; companyId: string } },
+    @Param('productId') productId: string,
+  ) {
+    return this.connections.previewTrendyolStock(request.user, productId);
+  }
+
   @Get('trendyol/:connectionId/products')
   @Header('Cache-Control', 'private, no-store')
   listTrendyolProducts(

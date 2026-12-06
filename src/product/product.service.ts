@@ -471,19 +471,22 @@ export class ProductService {
     });
 
     const candidates = products.filter((item) =>
-      item.isApproved && !item.marketplaceRejectedAt && item.variants.length === 0,
+      item.isApproved && !item.marketplaceRejectedAt,
     );
     const itemsWithOrigin = await withMarketplaceOrigin(this.prisma, candidates);
-    const n11ProductIds = new Set(
-      itemsWithOrigin
-        .filter((item) => item.marketplaceProvider === 'N11')
-        .map((item) => item.id),
+    const providerByProductId = new Map(
+      itemsWithOrigin.map((item) => [item.id, item.marketplaceProvider]),
     );
 
-    return products.map((item) => ({
-      ...item,
-      n11StockPreviewAvailable: n11ProductIds.has(item.id),
-    }));
+    return products.map((item) => {
+      const provider = providerByProductId.get(item.id);
+      return {
+        ...item,
+        n11StockPreviewAvailable: provider === 'N11' && item.variants.length === 0,
+        trendyolStockPreviewAvailable: provider === 'TRENDYOL' &&
+          item.variants.some((variant) => variant.isActive),
+      };
+    });
   }
 
   async getMineOne(user: any, productId: string) {

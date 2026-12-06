@@ -295,6 +295,12 @@ describe.each([
         .expect(404);
     }
 
+    if (!isN11) {
+      await http.get(`${connectionsPath}/stock-preview/${product.id}`)
+        .set('Authorization', `Bearer ${bearer}`)
+        .expect(404);
+    }
+
     const pendingCatalog = await catalog();
     expect(pendingCatalog.body).not.toContainEqual(expect.objectContaining({ id: product.id }));
     await http.get(detailPath)
@@ -393,6 +399,36 @@ describe.each([
     }
 
     const variantId = product.variants[0].id;
+    const sellerProducts = await http.get('/api/products/mine')
+      .set('Authorization', `Bearer ${bearer}`)
+      .expect(200);
+    expect(sellerProducts.body).toContainEqual(expect.objectContaining({
+      id: product.id,
+      trendyolStockPreviewAvailable: true,
+      n11StockPreviewAvailable: false,
+    }));
+
+    const stockPreview = await http.get(`${connectionsPath}/stock-preview/${product.id}`)
+      .set('Authorization', `Bearer ${bearer}`)
+      .expect(200);
+    expect(stockPreview.body).toEqual({
+      productId: product.id,
+      variants: [{
+        variantId: variantId,
+        name: product.variants[0].name,
+        barcode,
+        matched: true,
+        currentStock: 36,
+        sourceStock: 999,
+        reservedQuantity: 0,
+        difference: 963,
+        belowReservation: false,
+      }],
+    });
+    expect(await prisma!.productVariant.findUniqueOrThrow({ where: { id: variantId } }))
+      .toMatchObject({ stockQuantity: 36, reservedQuantity: 0 });
+
+
     const createOrder = (quantity: number, expectedTotalAmount: string) =>
       http.post('/api/orders/direct')
         .set('Authorization', `Bearer ${buyerBearer}`)
