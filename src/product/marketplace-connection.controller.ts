@@ -4,6 +4,7 @@ import {
   Get,
   Header,
   Param,
+  Patch,
   Post,
   Query,
   Req,
@@ -24,6 +25,7 @@ import {
   Matches,
   Max,
   Min,
+  ValidateIf,
   ValidateNested,
 } from 'class-validator';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
@@ -117,6 +119,24 @@ class TrendyolProductPreviewDto extends MarketplaceProductPreviewDto {
   variants!: TrendyolPreviewVariantDto[];
 }
 
+class UpdateN11StockDto {
+  @ValidateIf((_object, value) => value !== null)
+  @IsInt()
+  @Min(0)
+  @Max(2147483647)
+  expectedStock!: number | null;
+
+  @IsInt()
+  @Min(0)
+  @Max(2147483647)
+  expectedReservedQuantity!: number;
+
+  @IsInt()
+  @Min(0)
+  @Max(2147483647)
+  newTotalStock!: number;
+}
+
 @Controller('seller/marketplace-connections')
 @UseGuards(JwtAuthGuard, CompanyStatusGuard)
 export class MarketplaceConnectionController {
@@ -198,6 +218,21 @@ export class MarketplaceConnectionController {
     @Param('productId') productId: string,
   ) {
     return this.connections.previewN11Stock(request.user, productId);
+  }
+
+  @Patch('n11/stock/:productId')
+  @Header('Cache-Control', 'private, no-store')
+  updateN11Stock(
+    @Req() request: { user: { role: Role; companyId: string } },
+    @Param('productId') productId: string,
+    @Body(new ValidationPipe({
+      whitelist: true,
+      forbidNonWhitelisted: true,
+      validationError: { target: false, value: false },
+    }))
+    input: UpdateN11StockDto,
+  ) {
+    return this.connections.updateN11Stock(request.user, productId, input);
   }
 
   @Post('n11/:connectionId/verify')

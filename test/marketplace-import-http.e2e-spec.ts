@@ -395,6 +395,34 @@ describe.each([
       });
       expect(await prisma!.product.findUniqueOrThrow({ where: { id: product.id } }))
         .toMatchObject({ stockQuantity: 36, reservedQuantity: 0 });
+
+      const updateStock = (expectedReservedQuantity: number, newTotalStock: number) =>
+        http.patch(`${connectionsPath}/stock/${product.id}`)
+          .set('Authorization', `Bearer ${bearer}`)
+          .send({ expectedStock: 36, expectedReservedQuantity, newTotalStock });
+
+      await prisma!.product.update({
+        where: { id: product.id },
+        data: { reservedQuantity: 8 },
+      });
+
+      await updateStock(0, 20).expect(409);
+      await updateStock(8, 7).expect(400);
+      expect(await prisma!.product.findUniqueOrThrow({ where: { id: product.id } }))
+        .toMatchObject({ stockQuantity: 36, reservedQuantity: 8 });
+
+      const updatedStock = await updateStock(8, 20).expect(200);
+      expect(updatedStock.body).toEqual({
+        productId: product.id,
+        stockQuantity: 20,
+        reservedQuantity: 8,
+        availableStock: 12,
+      });
+
+      await updateStock(8, 21).expect(409);
+      const finalProduct = await prisma!.product.findUniqueOrThrow({ where: { id: product.id } });
+      expect(finalProduct).toMatchObject({ stockQuantity: 20, reservedQuantity: 8 });
+      expect(Number(finalProduct.basePrice)).toBe(90);
       return;
     }
 

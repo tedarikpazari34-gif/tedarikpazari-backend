@@ -151,6 +151,98 @@ export class MarketplaceConnectionService {
     user: { role: Role; companyId: string },
     productId: string,
   ) {
+    const { product, connectionId, externalProductId } =
+      await this.getN11StockTarget(user, productId);
+    const { items } = await this.fetchN11Products(
+      user, connectionId, 0, 1, externalProductId,
+    );
+    const source = items.find((item) => item.externalProductId === externalProductId);
+    if (!source) {
+      throw new NotFoundException('Eşleşen ürün n11 mağazasında bulunamadı');
+    }
+
+    const sourceStock = source.sourceStock !== null && source.sourceStock <= 2147483647
+      ? source.sourceStock : null;
+    return {
+      productId: product.id,
+      sourceStock,
+      currentStock: product.stockQuantity,
+      reservedQuantity: product.reservedQuantity,
+      difference: sourceStock === null || product.stockQuantity === null
+        ? null : sourceStock - product.stockQuantity,
+      belowReservation: sourceStock === null
+        ? null : sourceStock < product.reservedQuantity,
+    };
+  }
+
+  async updateN11Stock(
+    user: { role: Role; companyId: string },
+    productId: string,
+    input: {
+      expectedStock: number | null;
+      expectedReservedQuantity: number;
+      newTotalStock: number;
+    },
+  ) {
+    const { expectedStock, expectedReservedQuantity, newTotalStock } = input;
+    const validQuantity = (value: number) =>
+      Number.isInteger(value) && value >= 0 && value <= 2147483647;
+
+    if (
+      (expectedStock !== null && !validQuantity(expectedStock)) ||
+      !validQuantity(expectedReservedQuantity) ||
+      !validQuantity(newTotalStock)
+    ) {
+      throw new BadRequestException('Stok ve rezervasyon değerleri geçersiz');
+    }
+
+    const { product, connectionId } = await this.getN11StockTarget(user, productId);
+    const connection = await this.prisma.marketplaceConnection.findFirst({
+      where: { id: connectionId, sellerId: user.companyId, provider: MarketplaceProvider.N11 },
+      select: { id: true },
+    });
+    if (!connection) {
+      throw new NotFoundException('n11 mağaza kaydı bulunamadı');
+    }
+    if (
+      product.stockQuantity !== expectedStock ||
+      product.reservedQuantity !== expectedReservedQuantity
+    ) {
+      throw new ConflictException('Stok veya rezervasyon değişti. Önizlemeyi yenileyin.');
+    }
+    if (newTotalStock < expectedReservedQuantity) {
+      throw new BadRequestException('Toplam stok siparişlere ayrılan adedin altında olamaz');
+    }
+
+    const updated = await this.prisma.product.updateMany({
+      where: {
+        id: product.id,
+        sellerId: user.companyId,
+        archivedAt: null,
+        isApproved: true,
+        marketplaceRejectedAt: null,
+        variants: { none: {} },
+        stockQuantity: expectedStock,
+        reservedQuantity: expectedReservedQuantity,
+      },
+      data: { stockQuantity: newTotalStock },
+    });
+    if (updated.count !== 1) {
+      throw new ConflictException('Ürün, stok veya rezervasyon değişti. Önizlemeyi yenileyin.');
+    }
+
+    return {
+      productId: product.id,
+      stockQuantity: newTotalStock,
+      reservedQuantity: expectedReservedQuantity,
+      availableStock: newTotalStock - expectedReservedQuantity,
+    };
+  }
+
+  private async getN11StockTarget(
+    user: { role: Role; companyId: string },
+    productId: string,
+  ) {
     await this.productImport.assertImportAccess(user);
 
     const product = await this.prisma.product.findFirst({
@@ -200,26 +292,7 @@ export class MarketplaceConnectionService {
       throw new NotFoundException('Bu ürün için doğrulanabilir n11 bağlantısı bulunamadı');
     }
 
-    const { items } = await this.fetchN11Products(
-      user, connectionId, 0, 1, externalProductId,
-    );
-    const source = items.find((item) => item.externalProductId === externalProductId);
-    if (!source) {
-      throw new NotFoundException('Eşleşen ürün n11 mağazasında bulunamadı');
-    }
-
-    const sourceStock = source.sourceStock !== null && source.sourceStock <= 2147483647
-      ? source.sourceStock : null;
-    return {
-      productId: product.id,
-      sourceStock,
-      currentStock: product.stockQuantity,
-      reservedQuantity: product.reservedQuantity,
-      difference: sourceStock === null || product.stockQuantity === null
-        ? null : sourceStock - product.stockQuantity,
-      belowReservation: sourceStock === null
-        ? null : sourceStock < product.reservedQuantity,
-    };
+    return { product, connectionId, externalProductId };
   }
 
   async previewN11Product(
