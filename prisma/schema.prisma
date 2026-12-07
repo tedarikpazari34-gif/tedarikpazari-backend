@@ -129,6 +129,7 @@ enum ProductImportSource {
   EXCEL
   XML
   API
+  STOCK_PRICE
 }
 
 enum ProductImportStatus {

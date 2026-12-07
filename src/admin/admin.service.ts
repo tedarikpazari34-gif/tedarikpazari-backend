@@ -155,6 +155,35 @@ export class AdminService {
     });
   }
 
+  async listStockPriceJobs() {
+    const limit = 50;
+    const jobs = await this.prisma.productImportJob.findMany({
+      where: { source: 'STOCK_PRICE' },
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+      take: limit + 1,
+      select: {
+        id: true,
+        status: true,
+        createdAt: true,
+        completedAt: true,
+        totalRows: true,
+        processedRows: true,
+        updateRows: true,
+        unchangedRows: true,
+        errorRows: true,
+        seller: { select: { id: true, name: true } },
+        rows: {
+          where: { action: 'ERROR' },
+          orderBy: { rowNumber: 'asc' },
+          take: 10,
+          select: { rowNumber: true, sku: true, errors: true },
+        },
+      },
+    });
+
+    return { items: jobs.slice(0, limit), hasMore: jobs.length > limit };
+  }
+
   async listMarketplaceStockChecks() {
     const limit = 50;
     const rows = await this.prisma.marketplaceStockCheck.findMany({

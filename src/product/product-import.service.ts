@@ -1005,6 +1005,81 @@ export class ProductImportService {
     } as NormalizedProductRow;
   }
 
+  private async processStockPriceRow(
+    tx: Prisma.TransactionClient,
+    sellerId: string,
+    row: {
+      id: string;
+      productId: string | null;
+      action: ProductImportRowAction;
+      normalized: Prisma.JsonValue | null;
+    },
+    processingToken: string,
+  ): Promise<void> {
+    if (
+      row.action !== ProductImportRowAction.UPDATE ||
+      !row.productId ||
+      !row.normalized ||
+      typeof row.normalized !== 'object' ||
+      Array.isArray(row.normalized)
+    ) {
+      throw new BadRequestException('Stok ve fiyat önizlemesi geçersiz');
+    }
+
+    const snapshot = row.normalized as unknown as {
+      variantId: string | null;
+      stock?: { before: number | null; after: number; reserved: number };
+      price?: { before: string | null; after: string };
+    };
+    const { stock, price, variantId } = snapshot;
+    if ((!stock && !price) || (stock && stock.after < stock.reserved)) {
+      throw new BadRequestException('Yeni stok siparişlere ayrılan adedin altında olamaz');
+    }
+
+    // Satırı ve hedefi aynı işlemde güncelle. Hedef değişmişse ikisi de geri alınır.
+    const claimed = await tx.productImportRow.updateMany({
+      where: { id: row.id, processingToken, processedAt: null },
+      data: { processedAt: new Date(), processingToken: null, processingStartedAt: null },
+    });
+    if (claimed.count !== 1) return;
+
+    const ownership = { sellerId, archivedAt: null };
+    const stockWhere = stock
+      ? { stockQuantity: stock.before, reservedQuantity: stock.reserved }
+      : {};
+    const stockData = stock ? { stockQuantity: stock.after } : {};
+    const previousPrice = price?.before != null ? new Prisma.Decimal(price.before) : null;
+    const nextPrice = price ? new Prisma.Decimal(price.after) : undefined;
+
+    const result = variantId
+      ? await tx.productVariant.updateMany({
+          where: {
+            id: variantId,
+            productId: row.productId,
+            product: ownership,
+            ...stockWhere,
+            ...(price ? { price: previousPrice } : {}),
+          },
+          data: { ...stockData, ...(price ? { price: nextPrice } : {}) },
+        })
+      : await tx.product.updateMany({
+          where: {
+            id: row.productId,
+            ...ownership,
+            ...stockWhere,
+            ...(stock ? { variants: { none: {} } } : {}),
+            ...(price && previousPrice !== null ? { basePrice: previousPrice } : {}),
+          },
+          data: { ...stockData, ...(price ? { basePrice: nextPrice } : {}) },
+        });
+
+    if (result.count !== 1) {
+      throw new BadRequestException(
+        'Ürün, fiyat, stok veya rezervasyon önizlemeden sonra değişti. Yeni önizleme oluşturun.',
+      );
+    }
+  }
+
   private async processImportRow(
     tx: Prisma.TransactionClient,
     sellerId: string,
@@ -1929,7 +2004,11 @@ export class ProductImportService {
             );
           }
 
-          await this.processImportRow(tx, company.id, claimedRow);
+          if (job.source === ProductImportSource.STOCK_PRICE) {
+            await this.processStockPriceRow(tx, company.id, claimedRow, processingToken);
+          } else {
+            await this.processImportRow(tx, company.id, claimedRow);
+          }
         });
       } catch (error) {
         const message =
@@ -2721,6 +2800,144 @@ export class ProductImportService {
       }],
       input.relatedRows,
     );
+  }
+
+  async createStockPricePreview(
+    user: ImportUser,
+    input: { rows?: unknown },
+  ) {
+    const seller = await this.requireVerifiedSellerCompany(user);
+    if (!Array.isArray(input?.rows) || input.rows.length < 1 || input.rows.length > 100) {
+      throw new BadRequestException('Önizleme için 1 ile 100 arasında satır girin');
+    }
+
+    const seen = new Set<string>();
+    const edits = input.rows.map((value: unknown) => {
+      if (!value || typeof value !== 'object' || Array.isArray(value)) {
+        throw new BadRequestException('Stok ve fiyat satırı geçersiz');
+      }
+
+      const row = value as Record<string, unknown>;
+      const { productId, variantId, stockQuantity, price } = row;
+      if (
+        Object.keys(row).some((key) => !['productId', 'variantId', 'stockQuantity', 'price'].includes(key)) ||
+        typeof productId !== 'string' || !/^[a-zA-Z0-9_-]{1,64}$/.test(productId) ||
+        (variantId !== undefined &&
+          (typeof variantId !== 'string' || !/^[a-zA-Z0-9_-]{1,64}$/.test(variantId))) ||
+        (stockQuantity === undefined && price === undefined) ||
+        (stockQuantity !== undefined &&
+          (typeof stockQuantity !== 'number' || !Number.isInteger(stockQuantity) ||
+            stockQuantity < 0 || stockQuantity > 2147483647)) ||
+        (price !== undefined &&
+          (typeof price !== 'string' || !/^[0-9]{1,10}([.][0-9]{1,2})?$/.test(price)))
+      ) {
+        throw new BadRequestException('Ürün, stok veya fiyat değeri geçersiz');
+      }
+
+      const key = JSON.stringify([productId, variantId ?? null]);
+      if (seen.has(key)) {
+        throw new BadRequestException('Aynı ürün veya varyant birden fazla kez seçilemez');
+      }
+      seen.add(key);
+      return {
+        productId,
+        variantId: typeof variantId === 'string' ? variantId : undefined,
+        stockQuantity,
+        price,
+      };
+    });
+
+    const products = await this.prisma.product.findMany({
+      where: {
+        id: { in: [...new Set(edits.map((edit) => edit.productId))] },
+        sellerId: seller.id,
+        archivedAt: null,
+      },
+      select: {
+        id: true, title: true, sku: true, basePrice: true,
+        stockQuantity: true, reservedQuantity: true,
+        _count: { select: { variants: true } },
+        variants: {
+          where: { id: { in: edits.flatMap((edit) => edit.variantId ? [edit.variantId] : []) } },
+          select: {
+            id: true, name: true, sku: true, price: true,
+            stockQuantity: true, reservedQuantity: true,
+          },
+        },
+      },
+    });
+    const productsById = new Map(products.map((product) => [product.id, product]));
+
+    const rows = edits.map((edit, index) => {
+      const product = productsById.get(edit.productId);
+      const variant = edit.variantId
+        ? product?.variants.find((item) => item.id === edit.variantId)
+        : undefined;
+      if (!product || (edit.variantId && !variant)) {
+        throw new NotFoundException('Seçilen ürün veya varyant bulunamadı');
+      }
+
+      const target = variant ?? product;
+      const priceBefore = variant ? variant.price : product.basePrice;
+      const priceAfter = typeof edit.price === 'string' ? new Prisma.Decimal(edit.price) : undefined;
+      const snapshot = {
+        title: product.title,
+        variantName: variant?.name ?? null,
+        variantId: variant?.id ?? null,
+        ...(typeof edit.stockQuantity === 'number' ? {
+          stock: {
+            before: target.stockQuantity,
+            after: edit.stockQuantity,
+            reserved: target.reservedQuantity,
+          },
+        } : {}),
+        ...(priceAfter ? {
+          price: { before: priceBefore?.toString() ?? null, after: priceAfter.toString() },
+        } : {}),
+      };
+
+      const errors: string[] = [];
+      if (snapshot.stock && !variant && product._count.variants > 0) {
+        errors.push('Varyantlı ürünün stoğunu varyant satırından güncelleyin');
+      }
+      if (snapshot.stock && snapshot.stock.after < snapshot.stock.reserved) {
+        errors.push('Yeni stok siparişlere ayrılan adedin altında olamaz');
+      }
+
+      const changed =
+        (snapshot.stock && snapshot.stock.before !== snapshot.stock.after) ||
+        (snapshot.price && snapshot.price.before !== snapshot.price.after);
+
+      return {
+        rowNumber: index + 1,
+        productId: product.id,
+        sku: target.sku,
+        action: errors.length ? ProductImportRowAction.ERROR
+          : changed ? ProductImportRowAction.UPDATE : ProductImportRowAction.UNCHANGED,
+        rawData: snapshot,
+        normalized: snapshot,
+        errors,
+      };
+    });
+
+    const updateRows = rows.filter((row) => row.action === ProductImportRowAction.UPDATE).length;
+    const errorRows = rows.filter((row) => row.action === ProductImportRowAction.ERROR).length;
+
+    return this.prisma.productImportJob.create({
+      data: {
+        sellerId: seller.id,
+        source: ProductImportSource.STOCK_PRICE,
+        originalFileName: 'Toplu stok ve fiyat düzenlemesi',
+        status: updateRows > 0 ? ProductImportStatus.READY : ProductImportStatus.VALIDATED,
+        totalRows: rows.length,
+        readyRows: rows.length - errorRows,
+        updateRows,
+        errorRows,
+        unchangedRows: rows.length - updateRows - errorRows,
+        rows: { create: rows },
+      },
+      select: { id: true, status: true, updateRows: true, errorRows: true, unchangedRows: true },
+    });
   }
 
   private async createImportJob(

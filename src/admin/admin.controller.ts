@@ -121,6 +121,13 @@ export class AdminController {
   }
 
   @UseGuards(JwtAuthGuard, AdminGuard)
+  @Get('stock-price-jobs')
+  listStockPriceJobs(@Req() req: any) {
+    this.checkAdmin(req);
+    return this.adminService.listStockPriceJobs();
+  }
+
+  @UseGuards(JwtAuthGuard, AdminGuard)
   @Get('marketplace-stock-checks')
   listMarketplaceStockChecks(@Req() req: any) {
     this.checkAdmin(req);

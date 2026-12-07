@@ -44,6 +44,7 @@ describe.each([
   let isolated = false;
   let connectionId: string | undefined;
   let jobId: string | undefined;
+  const stockPriceJobIds: string[] = [];
   const runId = randomUUID();
   const sku = `NEX-E2E-${runId.toUpperCase()}`;
   const title = `Nex E2E ${provider} ürünü ${runId}`;
@@ -192,6 +193,7 @@ describe.each([
             },
           });
           if (jobId) await tx.productImportJob.deleteMany({ where: { id: jobId, sellerId } });
+          await tx.productImportJob.deleteMany({ where: { id: { in: stockPriceJobIds }, sellerId } });
           await tx.order.deleteMany({ where: { sellerId, product: { sellerId, sku } } });
           await tx.product.deleteMany({ where: { sellerId, sku } });
           await tx.marketplaceConnection.deleteMany({
@@ -581,6 +583,102 @@ describe.each([
       const finalProduct = await prisma!.product.findUniqueOrThrow({ where: { id: product.id } });
       expect(finalProduct).toMatchObject({ stockQuantity: 20, reservedQuantity: 8 });
       expect(Number(finalProduct.basePrice)).toBe(90);
+
+      const previewStockPrice = async (edit: { price?: string; stockQuantity?: number }) => {
+        const result = await http.post('/api/products/bulk-import/stock-price/preview')
+          .set('Authorization', `Bearer ${bearer}`)
+          .send({ rows: [{ productId: product.id, ...edit }] });
+        if (result.status !== 201) {
+          throw new Error(`Stok/fiyat önizlemesi HTTP ${result.status}: ${JSON.stringify(result.body?.message)}`);
+        }
+        expect(typeof result.body.id).toBe('string');
+        stockPriceJobIds.push(result.body.id);
+        expect(result.body).toMatchObject({ updateRows: 1, errorRows: 0 });
+        return result.body.id as string;
+      };
+
+      const applyStockPrice = async (id: string) => {
+        await http.post(`${jobsPath}/${id}/confirm`)
+          .set('Authorization', `Bearer ${bearer}`)
+          .expect(201);
+        await http.post(`${jobsPath}/${id}/process-next`)
+          .set('Authorization', `Bearer ${bearer}`)
+          .send({ batchSize: 1 })
+          .expect(201);
+        return prisma!.productImportRow.findFirstOrThrow({ where: { jobId: id } });
+      };
+
+      const readProduct = () =>
+        prisma!.product.findUniqueOrThrow({ where: { id: product.id } });
+
+      const priceOnly = await previewStockPrice({ price: '101.25' });
+      expect(Number((await readProduct()).basePrice)).toBe(90);
+      expect((await applyStockPrice(priceOnly)).action).toBe('UPDATE');
+      const afterPrice = await readProduct();
+      expect(afterPrice).toMatchObject({ stockQuantity: 20, reservedQuantity: 8 });
+      expect(Number(afterPrice.basePrice)).toBe(101.25);
+
+      const stockOnly = await previewStockPrice({ stockQuantity: 28 });
+      expect((await applyStockPrice(stockOnly)).action).toBe('UPDATE');
+      const afterStock = await readProduct();
+      expect(afterStock).toMatchObject({ stockQuantity: 28, reservedQuantity: 8 });
+      expect(Number(afterStock.basePrice)).toBe(101.25);
+
+      const buyerAfterStockPrice = await http.get(detailPath)
+        .set('Authorization', `Bearer ${buyerBearer}`)
+        .expect(200);
+      expect(Number(buyerAfterStockPrice.body.basePrice)).toBe(101.25);
+      expect(buyerAfterStockPrice.body.availableStock).toBe(20);
+      expect(buyerAfterStockPrice.body).not.toHaveProperty('reservedQuantity');
+      expect(buyerAfterStockPrice.body).not.toHaveProperty('normalized');
+
+
+      const stalePrice = await previewStockPrice({ price: '105.00' });
+      await prisma!.product.update({
+        where: { id: product.id },
+        data: { basePrice: 102 },
+      });
+      const priceError = await applyStockPrice(stalePrice);
+      expect(priceError.action).toBe('ERROR');
+      expect(priceError.errors).toEqual([expect.stringContaining('önizlemeden sonra değişti')]);
+      expect(Number((await readProduct()).basePrice)).toBe(102);
+
+      const staleReservation = await previewStockPrice({ stockQuantity: 25 });
+      await prisma!.product.update({
+        where: { id: product.id },
+        data: { reservedQuantity: 9 },
+      });
+      const reservationError = await applyStockPrice(staleReservation);
+      expect(reservationError.action).toBe('ERROR');
+      expect(reservationError.errors).toEqual([expect.stringContaining('önizlemeden sonra değişti')]);
+      expect(await readProduct()).toMatchObject({ stockQuantity: 28, reservedQuantity: 9 });
+
+      const adminJobsPath = '/api/admin/stock-price-jobs';
+      for (const token of [bearer, buyerBearer]) {
+        await http.get(adminJobsPath)
+          .set('Authorization', `Bearer ${token}`)
+          .expect(403);
+      }
+
+      const history = await http.get(adminJobsPath)
+        .set('Authorization', `Bearer ${adminBearer}`)
+        .expect(200);
+      expect(history.body.items).toContainEqual(expect.objectContaining({
+        id: priceOnly,
+        updateRows: 1,
+        errorRows: 0,
+        seller: expect.objectContaining({ id: sellerId }),
+      }));
+      expect(history.body.items).toContainEqual(expect.objectContaining({
+        id: staleReservation,
+        errorRows: 1,
+        rows: [expect.objectContaining({
+          rowNumber: 1,
+          errors: [expect.stringContaining('önizlemeden sonra değişti')],
+        })],
+      }));
+      expect(history.body.items).not.toContainEqual(expect.objectContaining({ id: jobId }));
+
       return;
     }
 

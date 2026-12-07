@@ -435,6 +435,13 @@ export class ProductController {
 
   @ApiBearerAuth()
   @UseGuards(JwtAuthGuard)
+  @Post('bulk-import/stock-price/preview')
+  createStockPricePreview(@Req() req: any, @Body() input: { rows?: unknown }) {
+    return this.productImportService.createStockPricePreview(req.user, input);
+  }
+
+  @ApiBearerAuth()
+  @UseGuards(JwtAuthGuard)
   @Post('bulk-import/jobs/:jobId/confirm')
   confirmImport(@Req() req: any, @Param('jobId') jobId: string) {
     return this.productImportService.confirmJob(req.user, jobId);

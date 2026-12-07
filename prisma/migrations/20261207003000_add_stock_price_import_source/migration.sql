@@ -1,0 +1,1 @@
+ALTER TYPE "ProductImportSource" ADD VALUE 'STOCK_PRICE';
