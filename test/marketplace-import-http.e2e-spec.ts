@@ -356,6 +356,17 @@ describe.each([
       expect(rejected.isApproved).toBe(false);
       expect(rejected.marketplaceRejectedAt).toBeInstanceOf(Date);
 
+      const sellerAfterRejection = await http.get('/api/products/mine')
+        .set('Authorization', `Bearer ${bearer}`)
+        .expect(200);
+      expect(sellerAfterRejection.body).toContainEqual(expect.objectContaining({
+        id: product.id,
+        isApproved: false,
+        marketplaceRejectedAt: rejected.marketplaceRejectedAt!.toISOString(),
+        marketplaceRejectionReason: rejectionReason,
+      }));
+
+
       const notifications = await prisma!.notification.findMany({
         where: {
           userId: sellerUserId,
