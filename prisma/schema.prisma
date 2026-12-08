@@ -467,6 +467,9 @@ model Product {
   isApproved Boolean @default(false)
   marketplaceRejectedAt      DateTime?
   marketplaceRejectionReason String?
+  marketplacePreviousRejectedAt      DateTime?
+  marketplacePreviousRejectionReason String?
+  marketplaceResubmittedAt           DateTime?
   archivedAt DateTime?
 
   createdAt DateTime @default(now())

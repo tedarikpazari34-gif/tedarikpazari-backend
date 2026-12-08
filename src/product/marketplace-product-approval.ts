@@ -55,6 +55,17 @@ export async function approveMarketplaceProduct<T extends Prisma.ProductInclude>
       data: { isApproved: true },
     });
 
+    if (result.count === 1) {
+      await tx.product.updateMany({
+        where: {
+          id: productId,
+          marketplaceResubmittedAt: { not: null },
+          isActive: false,
+        },
+        data: { isActive: true },
+      });
+    }
+
     const product = await tx.product.findFirst({
       where: { id: productId, archivedAt: null },
       include,

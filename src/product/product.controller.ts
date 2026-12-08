@@ -512,6 +512,13 @@ export class ProductController {
 
   @ApiBearerAuth()
   @UseGuards(JwtAuthGuard)
+  @Post(':id/marketplace-resubmit')
+  resubmitMarketplaceProduct(@Req() req: any, @Param('id') id: string) {
+    return this.productService.resubmitMarketplaceProduct(req.user, id);
+  }
+
+  @ApiBearerAuth()
+  @UseGuards(JwtAuthGuard)
   @Patch(':id/approve')
   approve(@Req() req: any, @Param('id') id: string) {
     return this.productService.approve(req.user, id);

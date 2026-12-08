@@ -88,6 +88,47 @@ describe.each([
     }
     isolated = true;
 
+    const fixtureAccounts = [
+      { suffix: 'seller', role: 'SELLER' },
+      { suffix: 'other-seller', role: 'SELLER' },
+      { suffix: 'buyer', role: 'BUYER' },
+      { suffix: 'admin', role: 'ADMIN' },
+    ] as const;
+
+    await prisma.$transaction(async (tx) => {
+      await tx.company.createMany({
+        data: fixtureAccounts.map(({ suffix, role }) => ({
+          id: `nex-e2e-company-${suffix}`,
+          name: `Nex E2E ${suffix}`,
+          role,
+          status: 'APPROVED',
+          verified: true,
+        })),
+        skipDuplicates: true,
+      });
+
+      await tx.user.createMany({
+        data: fixtureAccounts.map(({ suffix, role }) => ({
+          id: `nex-e2e-user-${suffix}`,
+          companyId: `nex-e2e-company-${suffix}`,
+          email: `${suffix}@nex-e2e.test`,
+          emailVerified: true,
+          password: 'fixture-login-disabled',
+          role,
+        })),
+        skipDuplicates: true,
+      });
+
+      await tx.category.upsert({
+        where: { id: 'nex-e2e-category-marketplace' },
+        update: {},
+        create: {
+          id: 'nex-e2e-category-marketplace',
+          name: 'Nex E2E Pazaryeri',
+        },
+      });
+    });
+
     jest.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
       const upstream = new URL(String(input));
       if (isN11) {
@@ -386,6 +427,66 @@ describe.each([
       await http.get(detailPath)
         .set('Authorization', `Bearer ${buyerBearer}`)
         .expect(404);
+      const correctedDescription = `Düzeltilmiş ürün açıklaması ${product.id}`;
+      await http.patch(detailPath)
+        .set('Authorization', `Bearer ${bearer}`)
+        .send({ description: correctedDescription })
+        .expect(200);
+
+      const resubmitPath = `${detailPath}/marketplace-resubmit`;
+      const otherSellerBearer = await tokenFor('nex-e2e-user-other-seller');
+      await http.post(resubmitPath)
+        .set('Authorization', `Bearer ${otherSellerBearer}`)
+        .expect(404);
+      await http.post(resubmitPath)
+        .set('Authorization', `Bearer ${buyerBearer}`)
+        .expect(403);
+
+      const resubmitted = await http.post(resubmitPath)
+        .set('Authorization', `Bearer ${bearer}`)
+        .expect(201);
+      expect(resubmitted.body).toMatchObject({ id: product.id, status: 'PENDING' });
+      expect(typeof resubmitted.body.marketplaceResubmittedAt).toBe('string');
+
+      await http.post(resubmitPath)
+        .set('Authorization', `Bearer ${bearer}`)
+        .expect(400);
+
+      const pendingAdmin = await http.get('/api/admin/products')
+        .set('Authorization', `Bearer ${adminBearer}`)
+        .expect(200);
+      expect(pendingAdmin.body).toContainEqual(expect.objectContaining({
+        id: product.id,
+        description: correctedDescription,
+        isApproved: false,
+        isActive: false,
+        marketplaceRejectedAt: null,
+        marketplacePreviousRejectedAt: rejected.marketplaceRejectedAt!.toISOString(),
+        marketplacePreviousRejectionReason: rejectionReason,
+        marketplaceResubmittedAt: resubmitted.body.marketplaceResubmittedAt,
+      }));
+
+      expect((await catalog()).body).not.toContainEqual(
+        expect.objectContaining({ id: product.id }),
+      );
+      await http.get(detailPath)
+        .set('Authorization', `Bearer ${buyerBearer}`)
+        .expect(404);
+
+      await http.post(`/api/admin/products/${product.id}/approve`)
+        .set('Authorization', `Bearer ${adminBearer}`)
+        .expect(201);
+
+      expect((await catalog()).body).toContainEqual(expect.objectContaining({ id: product.id }));
+      const visible = await http.get(detailPath)
+        .set('Authorization', `Bearer ${buyerBearer}`)
+        .expect(200);
+      expect(visible.body).toMatchObject({ id: product.id, description: correctedDescription });
+      expect(visible.body).not.toHaveProperty('marketplacePreviousRejectionReason');
+
+      expect(await prisma!.notification.count({
+        where: { userId: sellerUserId, message: approvalMessage },
+      })).toBe(1);
       return;
     }
 

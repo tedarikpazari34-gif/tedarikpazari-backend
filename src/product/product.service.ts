@@ -1522,6 +1522,58 @@ export class ProductService {
     });
   }
 
+  async resubmitMarketplaceProduct(user: any, id: string) {
+    await this.requireVerifiedSellerCompany(user);
+
+    const product = await this.prisma.product.findFirst({
+      where: { id, sellerId: user.companyId, archivedAt: null },
+      select: {
+        isApproved: true,
+        marketplaceRejectedAt: true,
+        marketplaceRejectionReason: true,
+        updatedAt: true,
+      },
+    });
+
+    if (!product) {
+      throw new NotFoundException('Ürün bulunamadı');
+    }
+
+    if (product.isApproved || !product.marketplaceRejectedAt) {
+      throw new BadRequestException(
+        'Yalnızca reddedilmiş pazaryeri ürünleri yeniden onaya gönderilebilir',
+      );
+    }
+
+    const marketplaceResubmittedAt = new Date();
+    const result = await this.prisma.product.updateMany({
+      where: {
+        id,
+        sellerId: user.companyId,
+        archivedAt: null,
+        isApproved: false,
+        marketplaceRejectedAt: product.marketplaceRejectedAt,
+        updatedAt: product.updatedAt,
+      },
+      data: {
+        marketplacePreviousRejectedAt: product.marketplaceRejectedAt,
+        marketplacePreviousRejectionReason: product.marketplaceRejectionReason,
+        marketplaceRejectedAt: null,
+        marketplaceRejectionReason: null,
+        marketplaceResubmittedAt,
+        isActive: false,
+      },
+    });
+
+    if (result.count !== 1) {
+      throw new BadRequestException(
+        'Ürün durumu değişti. Sayfayı yenileyip yeniden deneyin',
+      );
+    }
+
+    return { id, status: 'PENDING', marketplaceResubmittedAt };
+  }
+
   async approve(user: any, id: string) {
     if (user.role !== Role.ADMIN) {
       throw new ForbiddenException('Sadece ADMIN ürün onaylayabilir');
