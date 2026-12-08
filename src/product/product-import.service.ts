@@ -2805,6 +2805,10 @@ export class ProductImportService {
   async createStockPricePreview(
     user: ImportUser,
     input: { rows?: unknown },
+    expectedMarketplaceStocks?: ReadonlyMap<string, {
+      currentStock: number | null;
+      reservedQuantity: number;
+    }>,
   ) {
     const seller = await this.requireVerifiedSellerCompany(user);
     if (!Array.isArray(input?.rows) || input.rows.length < 1 || input.rows.length > 100) {
@@ -2878,6 +2882,20 @@ export class ProductImportService {
       }
 
       const target = variant ?? product;
+      if (expectedMarketplaceStocks) {
+        const key = JSON.stringify([edit.productId, edit.variantId ?? null]);
+        const expected = expectedMarketplaceStocks.get(key);
+        if (
+          !expected ||
+          target.stockQuantity !== expected.currentStock ||
+          target.reservedQuantity !== expected.reservedQuantity
+        ) {
+          throw new BadRequestException(
+            'Karşılaştırmadan sonra Nex stoğu veya rezervasyon değişti. Yeni stok kontrolü yapın.',
+          );
+        }
+      }
+
       const priceBefore = variant ? variant.price : product.basePrice;
       const priceAfter = typeof edit.price === 'string' ? new Prisma.Decimal(edit.price) : undefined;
       const snapshot = {

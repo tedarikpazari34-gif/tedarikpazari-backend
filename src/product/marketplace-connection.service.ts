@@ -288,6 +288,7 @@ export class MarketplaceConnectionService {
     const differences: Array<{
       productId: string;
       title: string;
+      variantId: string | null;
       variantName: string | null;
       currentStock: number | null;
       sourceStock: number;
@@ -303,7 +304,7 @@ export class MarketplaceConnectionService {
       if (!(await renewLease())) return null;
 
       const rows = isN11
-        ? [{ ...await this.previewN11Stock(user, product.id), name: null }]
+        ? [{ ...await this.previewN11Stock(user, product.id), variantId: null, name: null }]
         : (await this.previewTrendyolStock(user, product.id)).variants;
 
       for (const row of rows) {
@@ -320,6 +321,7 @@ export class MarketplaceConnectionService {
           differences.push({
             productId: product.id,
             title: product.title,
+            variantId: row.variantId,
             variantName: row.name,
             currentStock: row.currentStock,
             sourceStock: row.sourceStock,
@@ -332,6 +334,77 @@ export class MarketplaceConnectionService {
     }
 
     return { checkedProducts: products.length, checkedItems, differenceCount, unavailableCount, differences };
+  }
+
+  async createStockDifferencePreview(
+    user: { role: Role; companyId: string },
+    connectionId: string,
+    input: { checkedAt?: unknown; rowIndexes?: unknown },
+  ) {
+    const { checkedAt, rowIndexes } = input ?? {};
+    if (
+      typeof checkedAt !== 'string' ||
+      !Array.isArray(rowIndexes) ||
+      rowIndexes.length < 1 ||
+      rowIndexes.length > 50 ||
+      new Set(rowIndexes).size !== rowIndexes.length
+    ) {
+      throw new BadRequestException('Önizleme için geçerli stok farkı satırları seçin');
+    }
+
+    const settings = await this.getStockCheckSettings(user, connectionId);
+    const result = settings.lastResult;
+    if (
+      settings.lastCheckedAt?.toISOString() !== checkedAt ||
+      !result || typeof result !== 'object' || Array.isArray(result) ||
+      !Array.isArray(result.differences)
+    ) {
+      throw new BadRequestException(
+        'Stok karşılaştırması değişti veya bulunamadı. Sonucu yenileyin.',
+      );
+    }
+
+    const differences = result.differences;
+    const expected = new Map<string, {
+      currentStock: number | null;
+      reservedQuantity: number;
+    }>();
+    const rows = rowIndexes.map((index: unknown) => {
+      if (typeof index !== 'number' || !Number.isInteger(index) || index < 0 ||
+          index >= differences.length) {
+        throw new BadRequestException('Seçilen stok farkı satırı bulunamadı');
+      }
+
+      const row = differences[index];
+      if (!row || typeof row !== 'object' || Array.isArray(row)) {
+        throw new BadRequestException('Seçilen stok farkı satırı geçersiz');
+      }
+
+      const { productId, variantId, sourceStock, currentStock, reservedQuantity } = row;
+      if (
+        typeof productId !== 'string' ||
+        (variantId !== null && typeof variantId !== 'string') ||
+        typeof sourceStock !== 'number' ||
+        (currentStock !== null && typeof currentStock !== 'number') ||
+        typeof reservedQuantity !== 'number'
+      ) {
+        throw new BadRequestException(
+          'Seçilen satır güncelleme için gerekli bilgileri içermiyor. Yeni stok kontrolü bekleyin.',
+        );
+      }
+
+      expected.set(JSON.stringify([productId, variantId]), {
+        currentStock: typeof currentStock === 'number' ? currentStock : null,
+        reservedQuantity,
+      });
+      return {
+        productId,
+        ...(variantId !== null ? { variantId } : {}),
+        stockQuantity: sourceStock,
+      };
+    });
+
+    return this.productImport.createStockPricePreview(user, { rows }, expected);
   }
 
   async getStockCheckSettings(

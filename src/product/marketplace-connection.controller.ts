@@ -160,6 +160,16 @@ class MarketplaceStockCheckSettingsDto {
 export class MarketplaceConnectionController {
   constructor(private readonly connections: MarketplaceConnectionService) {}
 
+  @Post(':connectionId/stock-check-preview')
+  @Header('Cache-Control', 'private, no-store')
+  createStockDifferencePreview(
+    @Req() request: { user: { role: Role; companyId: string } },
+    @Param('connectionId') connectionId: string,
+    @Body() input: { checkedAt?: unknown; rowIndexes?: unknown },
+  ) {
+    return this.connections.createStockDifferencePreview(request.user, connectionId, input);
+  }
+
   @Get(':connectionId/stock-check-settings')
   @Header('Cache-Control', 'private, no-store')
   getStockCheckSettings(

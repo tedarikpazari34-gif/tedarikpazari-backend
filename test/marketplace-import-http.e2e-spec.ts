@@ -572,6 +572,71 @@ describe.each([
     expect(afterStock).toBe(beforeStock);
     expect(buyerAfterCheck.body).not.toHaveProperty('lastResult');
 
+    const differencePreviewPath = `/api/seller/marketplace-connections/${connectionId}/stock-check-preview`;
+    const checkedAt = scheduledResult.lastCheckedAt!.toISOString();
+    const selection = { checkedAt, rowIndexes: [0] };
+    const otherSellerStockBearer = await tokenFor('nex-e2e-user-other-seller');
+
+    await http.post(differencePreviewPath)
+      .set('Authorization', `Bearer ${otherSellerStockBearer}`)
+      .send(selection)
+      .expect(404);
+    await http.post(differencePreviewPath)
+      .set('Authorization', `Bearer ${buyerBearer}`)
+      .send(selection)
+      .expect(403);
+    await http.post(differencePreviewPath)
+      .set('Authorization', `Bearer ${bearer}`)
+      .send({ ...selection, checkedAt: new Date(0).toISOString() })
+      .expect(400);
+
+    const setTestStock = async (stockQuantity: number) => {
+      if (isN11) {
+        await prisma!.product.update({
+          where: { id: product.id }, data: { stockQuantity },
+        });
+      } else {
+        await prisma!.productVariant.update({
+          where: { id: product.variants[0].id }, data: { stockQuantity },
+        });
+      }
+    };
+    const readBuyerStock = async () => {
+      const response = await http.get(detailPath)
+        .set('Authorization', `Bearer ${buyerBearer}`)
+        .expect(200);
+      return isN11 ? response.body.availableStock : response.body.variants[0].availableStock;
+    };
+
+    await setTestStock(35);
+    await http.post(differencePreviewPath)
+      .set('Authorization', `Bearer ${bearer}`)
+      .send(selection)
+      .expect(400);
+    await setTestStock(36);
+
+    const differencePreview = await http.post(differencePreviewPath)
+      .set('Authorization', `Bearer ${bearer}`)
+      .send(selection)
+      .expect(201);
+    const differenceJobId: string = differencePreview.body.id;
+    expect(typeof differenceJobId).toBe('string');
+    stockPriceJobIds.push(differenceJobId);
+    expect(differencePreview.body).toMatchObject({ status: 'READY', updateRows: 1, errorRows: 0 });
+    expect(await readBuyerStock()).toBe(36);
+
+    await http.post(`${jobsPath}/${differenceJobId}/confirm`)
+      .set('Authorization', `Bearer ${bearer}`)
+      .expect(201);
+    await http.post(`${jobsPath}/${differenceJobId}/process-next`)
+      .set('Authorization', `Bearer ${bearer}`)
+      .send({ batchSize: 1 })
+      .expect(201);
+    expect(await readBuyerStock()).toBe(999);
+
+    // Sonraki test adımları başlangıç stoğunu kullanır.
+    await setTestStock(36);
+
     await http.put(settingsPath)
       .set('Authorization', `Bearer ${bearer}`)
       .send({ isActive: false, intervalMinutes: 60 })
