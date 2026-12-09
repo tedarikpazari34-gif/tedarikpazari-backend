@@ -158,6 +158,7 @@ enum ProductAttributeType {
 }
 
 model Company {
+  buyerEngagementEvents ProductEngagement[]
   id                         String        @id @default(cuid())
   name                       String
   taxNumber                  String?
@@ -433,6 +434,7 @@ model Brand {
 }
 
 model Product {
+  engagementEvents ProductEngagement[]
   id         String  @id @default(cuid())
   sellerId   String
   categoryId String?
@@ -1493,4 +1495,22 @@ model MarketplaceStockCheck {
   connection MarketplaceConnection @relation(fields: [connectionId], references: [id], onDelete: Cascade)
 
   @@index([isActive, nextCheckAt])
+}
+
+enum ProductEngagementKind {
+  VIEW
+  ADD_TO_CART
+}
+
+model ProductEngagement {
+  productId String
+  buyerId   String
+  day       DateTime              @db.Date
+  kind      ProductEngagementKind
+
+  product Product @relation(fields: [productId], references: [id], onDelete: Cascade)
+  buyer   Company @relation(fields: [buyerId], references: [id], onDelete: Cascade)
+
+  @@id([productId, day, kind, buyerId])
+  @@index([buyerId])
 }

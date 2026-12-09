@@ -175,6 +175,8 @@ export class DashboardService {
           totalAmount: true,
           payoutAmount: true,
           createdAt: true,
+          buyerId: true,
+          iyzicoPaidAt: true,
           paymentTransactions: {
             select: {
               status: true,
@@ -201,6 +203,87 @@ export class DashboardService {
     const revenueOrders = orders.filter((order) =>
       REVENUE_STATUSES.includes(order.status),
     );
+
+    const periodEnd = new Date();
+    const periodStart = new Date(periodEnd.getTime() - 30 * 24 * 60 * 60 * 1000);
+    const firstPaymentByBuyer = new Map<string, number>();
+    const buyersInPeriod = new Set<string>();
+    let paidOrderCount = 0;
+    let grossSalesInPeriod = new Prisma.Decimal(0);
+
+    for (const order of revenueOrders) {
+      const paidAt = order.iyzicoPaidAt?.getTime();
+      if (paidAt == null || paidAt >= periodEnd.getTime()) continue;
+
+      const firstPayment = firstPaymentByBuyer.get(order.buyerId);
+      if (firstPayment == null || paidAt < firstPayment) {
+        firstPaymentByBuyer.set(order.buyerId, paidAt);
+      }
+
+      if (paidAt >= periodStart.getTime()) {
+        paidOrderCount += 1;
+        buyersInPeriod.add(order.buyerId);
+        grossSalesInPeriod = grossSalesInPeriod.plus(order.totalAmount);
+      }
+    }
+
+    const newBuyerCount = [...buyersInPeriod].filter(
+      (buyerId) => (firstPaymentByBuyer.get(buyerId) ?? 0) >= periodStart.getTime(),
+    ).length;
+
+    const [funnel] = await this.prisma.$queryRaw<Array<{
+      periodStart: string;
+      periodEnd: string;
+      viewed: bigint;
+      addedToCart: bigint;
+      ordered: bigint;
+    }>>`
+      WITH bounds AS (
+        SELECT (CURRENT_TIMESTAMP AT TIME ZONE 'Europe/Istanbul')::date AS end_day
+      ),
+      views AS (
+        SELECT e."productId", e."buyerId", MIN(e.day) AS first_view
+        FROM "ProductEngagement" e
+        JOIN "Product" p ON p.id = e."productId"
+        CROSS JOIN bounds b
+        WHERE p."sellerId" = ${companyId}
+          AND e.kind = 'VIEW'
+          AND e.day >= b.end_day - 30 AND e.day < b.end_day
+        GROUP BY e."productId", e."buyerId"
+      ),
+      carts AS (
+        SELECT v."productId", v."buyerId", MIN(e.day) AS first_cart
+        FROM views v
+        JOIN "ProductEngagement" e
+          ON e."productId" = v."productId" AND e."buyerId" = v."buyerId"
+        CROSS JOIN bounds b
+        WHERE e.kind = 'ADD_TO_CART'
+          AND e.day >= v.first_view AND e.day < b.end_day
+        GROUP BY v."productId", v."buyerId"
+      )
+      SELECT
+        (b.end_day - 30)::text AS "periodStart",
+        (b.end_day - 1)::text AS "periodEnd",
+        (SELECT COUNT(*) FROM views) AS viewed,
+        (SELECT COUNT(*) FROM carts) AS "addedToCart",
+        (
+          SELECT COUNT(*)
+          FROM carts c
+          WHERE EXISTS (
+            SELECT 1
+            FROM "Order" o
+            WHERE o."sellerId" = ${companyId}
+              AND o."productId" = c."productId"
+              AND o."buyerId" = c."buyerId"
+              AND o.status IN ('PAID', 'PREPARING', 'SHIPPED', 'COMPLETED')
+              AND o."iyzicoPaidAt" >=
+                (c.first_cart::timestamp AT TIME ZONE 'Europe/Istanbul' AT TIME ZONE 'UTC')
+              AND o."iyzicoPaidAt" <
+                (b.end_day::timestamp AT TIME ZONE 'Europe/Istanbul' AT TIME ZONE 'UTC')
+          )
+        ) AS ordered
+      FROM bounds b
+    `;
 
     const grossSales = revenueOrders.reduce(
       (sum, order) => sum + Number(order.totalAmount),
@@ -262,6 +345,22 @@ export class DashboardService {
       totalOrders: orders.length,
       grossSales,
       totalPayout,
+      salesFunnel: {
+        periodStart: funnel.periodStart,
+        periodEnd: funnel.periodEnd,
+        viewed: Number(funnel.viewed),
+        addedToCart: Number(funnel.addedToCart),
+        ordered: Number(funnel.ordered),
+      },
+      salesAnalytics: {
+        periodStart: periodStart.toISOString(),
+        periodEnd: periodEnd.toISOString(),
+        paidOrderCount,
+        grossSales: grossSalesInPeriod.toFixed(2),
+        buyerCount: buyersInPeriod.size,
+        newBuyerCount,
+        returningBuyerCount: buyersInPeriod.size - newBuyerCount,
+      },
       pendingIyzicoPayout: pendingIyzicoPayout.toFixed(2),
       approvedIyzicoPayout: approvedIyzicoPayout.toFixed(2),
 

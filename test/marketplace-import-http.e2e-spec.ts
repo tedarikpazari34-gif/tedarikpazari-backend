@@ -572,6 +572,29 @@ describe.each([
     expect(afterStock).toBe(beforeStock);
     expect(buyerAfterCheck.body).not.toHaveProperty('lastResult');
 
+    const engagementPath = `${detailPath}/engagement`;
+    await http.post(engagementPath)
+      .set('Authorization', `Bearer ${bearer}`)
+      .send({ kind: 'VIEW' })
+      .expect(403);
+
+    const buyerEngagement = (kind: string) => http.post(engagementPath)
+      .set('Authorization', `Bearer ${buyerBearer}`)
+      .send({ kind });
+    await buyerEngagement('INVALID').expect(400);
+    await buyerEngagement('VIEW').expect(201);
+    await buyerEngagement('VIEW').expect(201);
+    await buyerEngagement('ADD_TO_CART').expect(201);
+
+    const engagementRows = await prisma!.productEngagement.findMany({
+      where: { productId: product.id },
+      select: { buyerId: true, kind: true },
+    });
+    expect(engagementRows).toHaveLength(2);
+    expect(engagementRows.map(({ kind }) => kind).sort())
+      .toEqual(['ADD_TO_CART', 'VIEW']);
+    expect(new Set(engagementRows.map(({ buyerId }) => buyerId)).size).toBe(1);
+
     const differencePreviewPath = `/api/seller/marketplace-connections/${connectionId}/stock-check-preview`;
     const checkedAt = scheduledResult.lastCheckedAt!.toISOString();
     const selection = { checkedAt, rowIndexes: [0] };

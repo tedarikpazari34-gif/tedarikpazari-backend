@@ -425,6 +425,51 @@ export class ProductService {
     };
   }
 
+  async recordProductEngagement(
+    user: { role: Role; companyId?: string },
+    productId: string,
+    kind: unknown,
+  ) {
+    if (user.role !== Role.BUYER || !user.companyId) {
+      throw new ForbiddenException('Ürün etkileşimi için alıcı oturumu gerekli');
+    }
+
+    if (kind !== 'VIEW' && kind !== 'ADD_TO_CART') {
+      throw new BadRequestException('Ürün etkileşim türü geçersiz');
+    }
+
+    const product = await this.prisma.product.findFirst({
+      where: {
+        id: productId,
+        sellerId: { not: user.companyId },
+        isActive: true,
+        isApproved: true,
+        archivedAt: null,
+        marketplaceRejectedAt: null,
+      },
+      select: { id: true },
+    });
+    if (!product) {
+      throw new NotFoundException('Yayındaki ürün bulunamadı');
+    }
+
+    const parts = new Intl.DateTimeFormat('en-GB', {
+      timeZone: 'Europe/Istanbul',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).formatToParts(new Date());
+    const part = (type: string) => Number(parts.find((item) => item.type === type)?.value);
+    const day = new Date(Date.UTC(part('year'), part('month') - 1, part('day')));
+
+    await this.prisma.productEngagement.createMany({
+      data: [{ productId: product.id, buyerId: user.companyId, day, kind }],
+      skipDuplicates: true,
+    });
+
+    return { ok: true };
+  }
+
   async listMine(user: any) {
     if (user.role !== Role.SELLER) {
       throw new ForbiddenException('Sadece SELLER kendi ürünlerini görebilir');

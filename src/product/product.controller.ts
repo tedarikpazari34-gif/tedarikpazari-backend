@@ -519,6 +519,17 @@ export class ProductController {
 
   @ApiBearerAuth()
   @UseGuards(JwtAuthGuard)
+  @Post(':id/engagement')
+  recordProductEngagement(
+    @Req() req: any,
+    @Param('id') id: string,
+    @Body() body: { kind?: unknown },
+  ) {
+    return this.productService.recordProductEngagement(req.user, id, body?.kind);
+  }
+
+  @ApiBearerAuth()
+  @UseGuards(JwtAuthGuard)
   @Patch(':id/approve')
   approve(@Req() req: any, @Param('id') id: string) {
     return this.productService.approve(req.user, id);
