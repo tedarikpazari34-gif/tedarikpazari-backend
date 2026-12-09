@@ -1,3 +1,4 @@
+import { TURKEY_CITIES } from './turkey-cities';
 import { ForbiddenException, Injectable } from '@nestjs/common';
 
 import {
@@ -9,6 +10,13 @@ import {
 } from '@prisma/client';
 
 import { PrismaService } from '../prisma/prisma.service';
+
+function cityKey(value: string) {
+  return value.trim().toLowerCase().normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '').replace(/ı/g, 'i');
+}
+
+const citiesByKey = new Map(TURKEY_CITIES.map((city) => [cityKey(city), city]));
 
 const REVENUE_STATUSES: OrderStatus[] = [
   OrderStatus.PAID,
@@ -177,6 +185,7 @@ export class DashboardService {
           createdAt: true,
           buyerId: true,
           iyzicoPaidAt: true,
+          buyer: { select: { city: true } },
           paymentTransactions: {
             select: {
               status: true,
@@ -208,6 +217,7 @@ export class DashboardService {
     const periodStart = new Date(periodEnd.getTime() - 30 * 24 * 60 * 60 * 1000);
     const firstPaymentByBuyer = new Map<string, number>();
     const buyersInPeriod = new Set<string>();
+    const buyerIdsByCity = new Map<string, Set<string>>();
     let paidOrderCount = 0;
     let grossSalesInPeriod = new Prisma.Decimal(0);
 
@@ -223,6 +233,12 @@ export class DashboardService {
       if (paidAt >= periodStart.getTime()) {
         paidOrderCount += 1;
         buyersInPeriod.add(order.buyerId);
+        const city = citiesByKey.get(cityKey(order.buyer?.city ?? ''));
+        if (city) {
+          const buyers = buyerIdsByCity.get(city) ?? new Set<string>();
+          buyers.add(order.buyerId);
+          buyerIdsByCity.set(city, buyers);
+        }
         grossSalesInPeriod = grossSalesInPeriod.plus(order.totalAmount);
       }
     }
@@ -358,6 +374,10 @@ export class DashboardService {
         paidOrderCount,
         grossSales: grossSalesInPeriod.toFixed(2),
         buyerCount: buyersInPeriod.size,
+        buyerCities: [...buyerIdsByCity]
+          .map(([city, buyers]) => ({ city, buyerCount: buyers.size }))
+          .filter(({ buyerCount }) => buyerCount >= 3)
+          .sort((a, b) => b.buyerCount - a.buyerCount || a.city.localeCompare(b.city, 'tr')),
         newBuyerCount,
         returningBuyerCount: buyersInPeriod.size - newBuyerCount,
       },

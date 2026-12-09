@@ -23,9 +23,11 @@ it('son 30 günde ödenen siparişleri ve benzersiz alıcı firmaları sayar', a
 
     const findMany = jest.fn().mockResolvedValue([
       order('1', 'returning', '2026-11-01T12:00:00Z'),
-      order('2', 'returning', '2026-11-09T12:00:00Z'),
-      order('3', 'new', '2026-12-01T12:00:00Z'),
-      order('4', 'new', '2026-12-02T12:00:00Z'),
+      { ...order('2', 'returning', '2026-11-09T12:00:00Z'), buyer: { city: 'İstanbul' } },
+      { ...order('3', 'new', '2026-12-01T12:00:00Z'), buyer: { city: 'ISTANBUL' } },
+      { ...order('4', 'new', '2026-12-02T12:00:00Z'), buyer: { city: 'ISTANBUL' } },
+      { ...order('8', 'third', '2026-12-03T12:00:00Z'), buyer: { city: ' istanbul ' } },
+      { ...order('9', 'fourth', '2026-12-04T12:00:00Z'), buyer: { city: 'Ankara' } },
       order('5', 'unpaid', null, OrderStatus.PENDING_PAYMENT),
       order('6', 'cancelled', '2026-12-02T12:00:00Z', OrderStatus.CANCELLED),
       order('7', 'outside', '2026-12-09T12:00:00Z'),
@@ -54,10 +56,11 @@ it('son 30 günde ödenen siparişleri ve benzersiz alıcı firmaları sayar', a
     expect(result.salesAnalytics).toEqual({
       periodStart: '2026-11-09T12:00:00.000Z',
       periodEnd: '2026-12-09T12:00:00.000Z',
-      paidOrderCount: 3,
-      grossSales: '270.75',
-      buyerCount: 2,
-      newBuyerCount: 1,
+      paidOrderCount: 5,
+      grossSales: '451.25',
+      buyerCount: 4,
+      buyerCities: [{ city: 'İstanbul', buyerCount: 3 }],
+      newBuyerCount: 3,
       returningBuyerCount: 1,
     });
   } finally {
